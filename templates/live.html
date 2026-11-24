@@ -44,22 +44,4 @@
     {% endif %}
   </div>
   {% endfor %}
-  {% if !live.changes.is_empty() %}
-  <details data-key="just-changed"{% if !live.running() %} open{% endif %}><summary>Just changed · {{ live.changes.len() }}</summary>
-    <div class="card">
-    {% for change in live.changes %}
-      <div class="row">
-        <div class="row-main">
-          <div class="row-title">{{ change.text }}</div>
-          <div class="meta">
-            {% if let Some(artist) = change.artist %}{% if let Some(dir) = change.artist_dir %}<a href="{{ crate::web::data::artist_link(&dir.display().to_string()) }}">{{ artist }}</a>{% else %}<span>{{ artist }}</span>{% endif %}{% endif %}
-            <span>{{ change.file }}</span>
-          </div>
-        </div>
-        <div class="row-side"><small class="muted">{{ change.at }}</small></div>
-      </div>
-    {% endfor %}
-    </div>
-  </details>
-  {% endif %}
 </section>
