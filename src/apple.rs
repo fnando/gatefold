@@ -16,6 +16,8 @@ use ureq::Agent;
 
 const LOOKUP_ENDPOINT: &str = "https://itunes.apple.com/lookup";
 const SEARCH_ENDPOINT: &str = "https://itunes.apple.com/search";
+/// The storefront the Search API uses when none is given.
+const DEFAULT_STOREFRONT: &str = "us";
 /// Search results to sift through: the one we want is rarely far down.
 const SEARCH_LIMIT: &str = "25";
 /// The Lookup API allows roughly 20 calls per minute.
@@ -83,37 +85,71 @@ impl Lookup {
                 .query("entity", "album")
                 .query(key, value)
         };
-        Ok(self
-            .fetch(build, waiter, "lookup")?
-            .as_ref()
-            .and_then(album_from))
+        match self.fetch(build, waiter, "lookup")? {
+            Fetched::Json(value) => Ok(album_from(&value)),
+            Fetched::NotFound => Ok(None),
+            Fetched::BadRequest => bail!("itunes lookup returned 400"),
+        }
     }
 
     /// Search albums by name (the Search API shares the Lookup API's rate limit).
     /// Searched in the `country` storefront when given (an ISO 3166-1 code), else
-    /// Apple's default, the US one. The raw response, for [`album_by_name`].
+    /// Apple's default, the US one. A country Apple has no storefront for is
+    /// refused (`400`); the search is then repeated without it. The raw response,
+    /// for [`album_by_name`].
     pub fn search_albums<W: RateLimitWaiter>(
         &self,
         term: &str,
         country: Option<&str>,
         waiter: &W,
     ) -> Result<Option<Value>> {
-        let build = || {
-            let request = self
-                .agent
-                .get(SEARCH_ENDPOINT)
-                .header("User-Agent", self.user_agent.as_str())
-                .header("Accept", "application/json")
-                .query("media", "music")
-                .query("entity", "album")
-                .query("limit", SEARCH_LIMIT)
-                .query("term", term);
-            match country {
-                Some(country) => request.query("country", country),
-                None => request,
-            }
-        };
-        self.fetch(build, waiter, "search")
+        let mut fetched = self.fetch(|| self.search_request(term, country), waiter, "search")?;
+        if matches!(fetched, Fetched::BadRequest) && country.is_some() {
+            fetched = self.fetch(|| self.search_request(term, None), waiter, "search")?;
+        }
+        match fetched {
+            Fetched::Json(value) => Ok(Some(value)),
+            Fetched::NotFound => Ok(None),
+            Fetched::BadRequest => bail!("itunes search returned 400"),
+        }
+    }
+
+    /// Search albums by name in one more storefront, after [`Self::search_albums`]
+    /// came up empty. A country Apple has no storefront for has nothing to find.
+    pub fn search_albums_in<W: RateLimitWaiter>(
+        &self,
+        term: &str,
+        country: &str,
+        waiter: &W,
+    ) -> Result<Option<Value>> {
+        match self.fetch(
+            || self.search_request(term, Some(country)),
+            waiter,
+            "search",
+        )? {
+            Fetched::Json(value) => Ok(Some(value)),
+            Fetched::NotFound | Fetched::BadRequest => Ok(None),
+        }
+    }
+
+    fn search_request(
+        &self,
+        term: &str,
+        country: Option<&str>,
+    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let request = self
+            .agent
+            .get(SEARCH_ENDPOINT)
+            .header("User-Agent", self.user_agent.as_str())
+            .header("Accept", "application/json")
+            .query("media", "music")
+            .query("entity", "album")
+            .query("limit", SEARCH_LIMIT)
+            .query("term", term);
+        match country {
+            Some(country) => request.query("country", country),
+            None => request,
+        }
     }
 
     fn fetch<W: RateLimitWaiter>(
@@ -121,17 +157,26 @@ impl Lookup {
         build: impl Fn() -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
         waiter: &W,
         what: &str,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Fetched> {
         let mut response = net::get(build, self.delay, &POLICY, waiter)?;
         match response.status().as_u16() {
             200 => {
                 let body = net::read_text(&mut response, MAX_BODY_BYTES)?;
-                Ok(Some(serde_json::from_str(&body)?))
+                Ok(Fetched::Json(serde_json::from_str(&body)?))
             }
-            404 => Ok(None),
+            404 => Ok(Fetched::NotFound),
+            400 => Ok(Fetched::BadRequest),
             other => bail!("itunes {what} returned {other}"),
         }
     }
+}
+
+/// What an iTunes API request came back with (throttling is retried in `net`).
+enum Fetched {
+    Json(Value),
+    NotFound,
+    /// Apple refused a parameter, such as a country it has no storefront for.
+    BadRequest,
 }
 
 /// The first album collection in a Lookup response that has artwork.
@@ -179,8 +224,13 @@ pub struct NameHint {
     pub track_count: Option<u32>,
     /// Release year, to prefer among several same-named editions.
     pub year: Option<String>,
-    /// Release country (ISO 3166-1), to search that storefront.
+    /// Release country (ISO 3166-1), to search that storefront. Not
+    /// `MusicBrainz`'s `XW` (worldwide) or `XE` (Europe): Apple has no such
+    /// storefront and refuses them.
     pub country: Option<String>,
+    /// The album artist's `MusicBrainz` id: their country is the storefront to
+    /// try next when the release's (or the default) has nothing.
+    pub artist_id: Option<String>,
 }
 
 impl NameHint {
@@ -194,12 +244,6 @@ impl NameHint {
         let artist = meta.album_artist()?;
         let release = &meta.release;
         let single_disc = release.disc_total.is_none_or(|discs| discs <= 1);
-        let country = release
-            .release_country
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
-            .map(str::to_ascii_lowercase);
         Some(Self {
             title: title.to_string(),
             artist: artist.to_string(),
@@ -209,7 +253,13 @@ impl NameHint {
                 .as_deref()
                 .or(release.original_date.as_deref())
                 .and_then(year_of),
-            country,
+            country: release.release_country.as_deref().and_then(storefront),
+            artist_id: meta
+                .musicbrainz_album_artist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         })
     }
 
@@ -254,6 +304,15 @@ pub fn album_by_name(response: &Value, hint: &NameHint) -> Option<Album> {
         })
     });
     same_year.into_iter().chain(matches).find_map(album_result)
+}
+
+/// A `MusicBrainz` country as an Apple storefront: lowercased ISO 3166-1, and
+/// not `XW` (worldwide) or `XE` (Europe), which Apple has no storefront for.
+pub fn storefront(country: &str) -> Option<String> {
+    let country = country.trim();
+    (country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| country.to_ascii_lowercase())
+        .filter(|c| !matches!(c.as_str(), "xw" | "xe"))
 }
 
 /// Apple suffixes EPs and singles with their kind: `Remédios - EP`.
@@ -378,7 +437,7 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
     if found.is_none()
         && let Some(hint) = hint
     {
-        found = via_name(lookup, waiter, hint)?;
+        found = via_name(state, mb, lookup, waiter, hint)?;
     }
 
     if let Some((album, via)) = found {
@@ -469,13 +528,43 @@ fn via_group<W: RateLimitWaiter>(
 
 /// Look the album up by what the tags call it, for releases `MusicBrainz` holds
 /// no barcode or Apple Music link for (see [`album_by_name`] for what counts).
+/// Searched in the release country's storefront, else Apple's default; when
+/// that has nothing, in the album artist's country's (from their `MusicBrainz`
+/// record, cached for the artist-images pass too), as a worldwide digital
+/// release by a Japanese band is sold in Japan, not the US.
 fn via_name<W: RateLimitWaiter>(
+    state: &State,
+    mb: &musicbrainz::Client,
     lookup: &Lookup,
     waiter: &W,
     hint: &NameHint,
 ) -> Result<Option<(Album, &'static str)>> {
-    let Some(response) = lookup.search_albums(&hint.term(), hint.country.as_deref(), waiter)?
+    let term = hint.term();
+    let tried = hint.country.as_deref().unwrap_or(DEFAULT_STOREFRONT);
+    if let Some(response) = lookup.search_albums(&term, hint.country.as_deref(), waiter)?
+        && let Some(album) = album_by_name(&response, hint)
+    {
+        return Ok(Some((album, "name search")));
+    }
+    let Some(artist) = hint.artist_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(record) = cached_or_fetched(
+        state.load_musicbrainz_artist(artist)?,
+        || mb.artist(artist, waiter),
+        |v| state.save_musicbrainz_artist(artist, v),
+    )?
     else {
+        return Ok(None);
+    };
+    let Some(home) = musicbrainz::artist_country(&record)
+        .as_deref()
+        .and_then(storefront)
+        .filter(|home| home != tried)
+    else {
+        return Ok(None);
+    };
+    let Some(response) = lookup.search_albums_in(&term, &home, waiter)? else {
         return Ok(None);
     };
     Ok(album_by_name(&response, hint).map(|album| (album, "name search")))
@@ -628,6 +717,7 @@ mod tests {
             track_count: Some(12),
             year: Some("2023".into()),
             country: Some("br".into()),
+            artist_id: None,
         }
     }
 
@@ -701,20 +791,30 @@ mod tests {
         meta.release.disc_total = Some(1);
         meta.release.date = Some("2023-05-12".into());
         meta.release.release_country = Some("BR".into());
+        meta.musicbrainz_album_artist_id = Some("d08fb778-e4d5-41ba-85ab-9c458c9bd152".into());
         let h = NameHint::from_tags(&meta).unwrap();
-        assert_eq!(h, hint("Remédios", "Supercombo"));
+        let mut wanted = hint("Remédios", "Supercombo");
+        wanted.artist_id = Some("d08fb778-e4d5-41ba-85ab-9c458c9bd152".into());
+        assert_eq!(h, wanted);
         assert_eq!(h.term(), "Supercombo Remédios");
 
         meta.album_artist_name = Some("Various Artists".into());
         meta.release.disc_total = Some(2);
         meta.release.date = None;
         meta.release.original_date = Some("1999".into());
-        meta.release.release_country = Some("XW".into());
+        meta.release.release_country = Some("JP".into());
         let h = NameHint::from_tags(&meta).unwrap();
         assert_eq!(h.artist, "Various Artists");
         assert_eq!(h.track_count, None, "several discs: Apple counts them all");
         assert_eq!(h.year.as_deref(), Some("1999"));
-        assert_eq!(h.country.as_deref(), Some("xw"));
+        assert_eq!(h.country.as_deref(), Some("jp"));
+
+        // Worldwide and Europe aren't storefronts; Apple refuses them.
+        meta.release.release_country = Some("XW".into());
+        assert_eq!(NameHint::from_tags(&meta).unwrap().country, None);
+        assert_eq!(storefront("XE"), None);
+        assert_eq!(storefront(" JP ").as_deref(), Some("jp"));
+        assert_eq!(storefront("Japan"), None);
 
         meta.album_name = None;
         assert_eq!(NameHint::from_tags(&meta), None);

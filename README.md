@@ -314,7 +314,11 @@ For each discovered track:
    `MusicBrainz` release, else by an Apple Music link on any other release in the same
    release group (one browse request), else by name: a Search API query
    (`itunes.apple.com/search`) for the tagged album artist and title, in the tagged
-   release country's storefront, accepting an album with the same title and artist
+   release country's storefront (else Apple's default, the US one), then in the album
+   artist's country's storefront (from their `MusicBrainz` record, cached at
+   `<state-dir>/artist/<id>.mb.json` for the artist-images pass too) when the first has
+   nothing — a worldwide digital release by a Japanese band is sold in Japan, not the US —
+   accepting an album with the same title and artist
    (ignoring case, accents and punctuation, and Apple's `- EP` / `- Single` suffix) and
    the same track count for single-disc releases, preferring the edition from the tagged
    year. A match yields the artwork at `…/1500x1500bb.jpg`

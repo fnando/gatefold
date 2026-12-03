@@ -262,6 +262,25 @@ pub fn release_barcode(release: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// An artist's country (ISO 3166-1): the `country` field, else the first code
+/// of their area. `None` for artists `MusicBrainz` places nowhere.
+pub fn artist_country(artist: &Value) -> Option<String> {
+    artist
+        .get("country")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            artist
+                .get("area")?
+                .get("iso-3166-1-codes")?
+                .as_array()?
+                .first()?
+                .as_str()
+        })
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
 /// The Apple Music album id among a release's URL relations (first current one).
 pub fn apple_album_link(release: &Value) -> Option<String> {
     release
@@ -308,6 +327,26 @@ fn path_of(url: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_the_artists_country() {
+        assert_eq!(
+            artist_country(&json!({"country": "JP", "area": {"iso-3166-1-codes": ["XW"]}}))
+                .as_deref(),
+            Some("JP")
+        );
+        assert_eq!(
+            artist_country(&json!({"country": null, "area": {"iso-3166-1-codes": ["BR"]}}))
+                .as_deref(),
+            Some("BR"),
+            "no country: the area's code"
+        );
+        assert_eq!(
+            artist_country(&json!({"area": {"name": "Rio de Janeiro"}})),
+            None
+        );
+        assert_eq!(artist_country(&json!({"country": ""})), None);
+    }
 
     #[test]
     fn public_host_detection() {
