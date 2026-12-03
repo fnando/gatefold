@@ -1958,6 +1958,7 @@ fn fetch_cover(
         release,
         group,
         meta.barcode.as_deref(),
+        apple::NameHint::from_tags(meta).as_ref(),
         recheck,
     )?;
     let mut found = None;
@@ -2181,6 +2182,7 @@ fn fetch_cover_video(
         release,
         group,
         meta.barcode.as_deref(),
+        apple::NameHint::from_tags(meta).as_ref(),
         false,
     )?;
     let master = match album {

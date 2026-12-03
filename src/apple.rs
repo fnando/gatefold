@@ -1,7 +1,8 @@
 //! Apple Music album artwork: the public iTunes Lookup API (key-less, documented)
-//! finds an album by barcode or Apple id and returns its artwork URL, and Apple's
-//! image host renders that asset at any requested size.
+//! finds an album by barcode or Apple id, the Search API by name, and both return
+//! its artwork URL, which Apple's image host renders at any requested size.
 
+use crate::metadata::TrackMetadata;
 use crate::musicbrainz;
 use crate::net::{self, Policy, RateLimitWaiter};
 use crate::state::State;
@@ -9,9 +10,14 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 use ureq::Agent;
 
 const LOOKUP_ENDPOINT: &str = "https://itunes.apple.com/lookup";
+const SEARCH_ENDPOINT: &str = "https://itunes.apple.com/search";
+/// Search results to sift through: the one we want is rarely far down.
+const SEARCH_LIMIT: &str = "25";
 /// The Lookup API allows roughly 20 calls per minute.
 const MIN_DELAY: Duration = Duration::from_secs(3);
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
@@ -77,43 +83,202 @@ impl Lookup {
                 .query("entity", "album")
                 .query(key, value)
         };
+        Ok(self
+            .fetch(build, waiter, "lookup")?
+            .as_ref()
+            .and_then(album_from))
+    }
+
+    /// Search albums by name (the Search API shares the Lookup API's rate limit).
+    /// Searched in the `country` storefront when given (an ISO 3166-1 code), else
+    /// Apple's default, the US one. The raw response, for [`album_by_name`].
+    pub fn search_albums<W: RateLimitWaiter>(
+        &self,
+        term: &str,
+        country: Option<&str>,
+        waiter: &W,
+    ) -> Result<Option<Value>> {
+        let build = || {
+            let request = self
+                .agent
+                .get(SEARCH_ENDPOINT)
+                .header("User-Agent", self.user_agent.as_str())
+                .header("Accept", "application/json")
+                .query("media", "music")
+                .query("entity", "album")
+                .query("limit", SEARCH_LIMIT)
+                .query("term", term);
+            match country {
+                Some(country) => request.query("country", country),
+                None => request,
+            }
+        };
+        self.fetch(build, waiter, "search")
+    }
+
+    fn fetch<W: RateLimitWaiter>(
+        &self,
+        build: impl Fn() -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+        waiter: &W,
+        what: &str,
+    ) -> Result<Option<Value>> {
         let mut response = net::get(build, self.delay, &POLICY, waiter)?;
         match response.status().as_u16() {
             200 => {
                 let body = net::read_text(&mut response, MAX_BODY_BYTES)?;
-                let value: Value = serde_json::from_str(&body)?;
-                Ok(album_from(&value))
+                Ok(Some(serde_json::from_str(&body)?))
             }
             404 => Ok(None),
-            other => bail!("itunes lookup returned {other}"),
+            other => bail!("itunes {what} returned {other}"),
         }
     }
 }
 
 /// The first album collection in a Lookup response that has artwork.
 pub fn album_from(response: &Value) -> Option<Album> {
+    collections(response).find_map(album_result)
+}
+
+/// The album collections in a Lookup or Search response.
+fn collections(response: &Value) -> impl Iterator<Item = &Value> {
     response
-        .get("results")?
-        .as_array()?
-        .iter()
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter(|r| r.get("wrapperType").and_then(Value::as_str) == Some("collection"))
-        .find_map(|r| {
-            let base = asset_base(r.get("artworkUrl100")?.as_str()?)?;
-            let id = match r.get("collectionId")? {
-                Value::Number(n) => n.to_string(),
-                Value::String(s) => s.clone(),
-                _ => return None,
-            };
-            Some(Album {
-                id,
-                name: r
-                    .get("collectionName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                artwork_base: base,
-            })
+}
+
+/// One result as an [`Album`]; `None` without artwork or an id.
+fn album_result(result: &Value) -> Option<Album> {
+    let base = asset_base(result.get("artworkUrl100")?.as_str()?)?;
+    let id = match result.get("collectionId")? {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    Some(Album {
+        id,
+        name: result
+            .get("collectionName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        artwork_base: base,
+    })
+}
+
+/// What the tags say an album is called, for finding it on Apple Music by name
+/// when `MusicBrainz` holds neither a barcode nor an Apple Music link for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameHint {
+    pub title: String,
+    pub artist: String,
+    /// Tracks on the album, when the tags give the total (single-disc only:
+    /// Apple counts every disc together, `TRACKTOTAL` one disc).
+    pub track_count: Option<u32>,
+    /// Release year, to prefer among several same-named editions.
+    pub year: Option<String>,
+    /// Release country (ISO 3166-1), to search that storefront.
+    pub country: Option<String>,
+}
+
+impl NameHint {
+    /// From a track's tags; `None` without an album title and artist.
+    pub fn from_tags(meta: &TrackMetadata) -> Option<Self> {
+        let title = meta
+            .album_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let artist = meta.album_artist()?;
+        let release = &meta.release;
+        let single_disc = release.disc_total.is_none_or(|discs| discs <= 1);
+        let country = release
+            .release_country
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+            .map(str::to_ascii_lowercase);
+        Some(Self {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            track_count: release.track_total.filter(|_| single_disc),
+            year: release
+                .date
+                .as_deref()
+                .or(release.original_date.as_deref())
+                .and_then(year_of),
+            country,
         })
+    }
+
+    /// What to search for: artist and title together narrow it best.
+    pub fn term(&self) -> String {
+        format!("{} {}", self.artist, self.title)
+    }
+}
+
+/// The album in a Search response that is this one: same title and artist
+/// (compared loosely, see [`fold`]), and the same number of tracks when known.
+/// Among several, the one released in the hinted year wins; else the first.
+pub fn album_by_name(response: &Value, hint: &NameHint) -> Option<Album> {
+    let title = fold(&hint.title);
+    let artist = fold(&hint.artist);
+    if title.is_empty() || artist.is_empty() {
+        return None;
+    }
+    let matches: Vec<&Value> = collections(response)
+        .filter(|r| {
+            let name = r
+                .get("collectionName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let by = r.get("artistName").and_then(Value::as_str).unwrap_or("");
+            let tracks = r.get("trackCount").and_then(Value::as_u64);
+            fold(strip_kind(name)) == title
+                && fold(by) == artist
+                && match (hint.track_count, tracks) {
+                    (Some(wanted), Some(got)) => u64::from(wanted) == got,
+                    _ => true,
+                }
+        })
+        .collect();
+    let same_year = hint.year.as_deref().and_then(|year| {
+        matches.iter().copied().find(|r| {
+            r.get("releaseDate")
+                .and_then(Value::as_str)
+                .and_then(year_of)
+                .as_deref()
+                == Some(year)
+        })
+    });
+    same_year.into_iter().chain(matches).find_map(album_result)
+}
+
+/// Apple suffixes EPs and singles with their kind: `Remédios - EP`.
+fn strip_kind(name: &str) -> &str {
+    ["- EP", "- Single"]
+        .iter()
+        .find_map(|kind| name.strip_suffix(kind))
+        .map_or(name, str::trim_end)
+}
+
+/// Lowercased alphanumerics with accents dropped, so `Remédios` is `Remedios`,
+/// `AC/DC` is `ACDC`, and `OK Computer` is `ok computer` however it is spaced.
+fn fold(text: &str) -> String {
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c) && c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The leading `YYYY` of a date, when it has one.
+fn year_of(date: &str) -> Option<String> {
+    let year = date.trim().get(..4)?;
+    year.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| year.to_string())
 }
 
 /// Digits only; UPC-A, EAN-13 and GTIN-14 are all accepted by the Lookup API.
@@ -158,14 +323,15 @@ pub struct ReleaseArt {
     pub album_name: String,
     pub artwork_url: String,
     /// How the album was matched: `barcode`, `musicbrainz barcode`,
-    /// `musicbrainz link`, or `sibling release link`.
+    /// `musicbrainz link`, `sibling release link`, or `name search`.
     pub via: String,
 }
 
 /// Find the Apple Music artwork for a release. Tries, in order: the barcode from
 /// the file's tags; the barcode or Apple link on the `MusicBrainz` release; an
-/// Apple link on any other release in the same release group. A hit is cached per
-/// release; `None` records a miss.
+/// Apple link on any other release in the same release group; a search by the
+/// tagged title and artist (`hint`). A hit is cached per release; `None` records
+/// a miss.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_release_art<W: RateLimitWaiter>(
     state: &State,
@@ -175,6 +341,7 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
     release: &str,
     group: Option<&str>,
     tagged_barcode: Option<&str>,
+    hint: Option<&NameHint>,
     recheck: bool,
 ) -> Result<Option<ReleaseArt>> {
     if !recheck
@@ -207,6 +374,11 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
         && let Some(group) = group
     {
         found = via_group(state, mb, lookup, waiter, group, recheck)?;
+    }
+    if found.is_none()
+        && let Some(hint) = hint
+    {
+        found = via_name(lookup, waiter, hint)?;
     }
 
     if let Some((album, via)) = found {
@@ -293,6 +465,20 @@ fn via_group<W: RateLimitWaiter>(
         return Ok(Some((album, "sibling release link")));
     }
     Ok(None)
+}
+
+/// Look the album up by what the tags call it, for releases `MusicBrainz` holds
+/// no barcode or Apple Music link for (see [`album_by_name`] for what counts).
+fn via_name<W: RateLimitWaiter>(
+    lookup: &Lookup,
+    waiter: &W,
+    hint: &NameHint,
+) -> Result<Option<(Album, &'static str)>> {
+    let Some(response) = lookup.search_albums(&hint.term(), hint.country.as_deref(), waiter)?
+    else {
+        return Ok(None);
+    };
+    Ok(album_by_name(&response, hint).map(|album| (album, "name search")))
 }
 
 /// A cached JSON document, or the freshly fetched one (saved for next time).
@@ -424,6 +610,114 @@ mod tests {
             album_from(&json!({ "resultCount": 0, "results": [] })),
             None
         );
+    }
+
+    fn search_result(id: u64, artist: &str, name: &str, tracks: u64, date: &str) -> Value {
+        json!({
+            "wrapperType": "collection", "collectionType": "Album",
+            "collectionId": id, "artistName": artist, "collectionName": name,
+            "trackCount": tracks, "releaseDate": format!("{date}T12:00:00Z"),
+            "artworkUrl100": format!("{BASE}/100x100bb.jpg")
+        })
+    }
+
+    fn hint(title: &str, artist: &str) -> NameHint {
+        NameHint {
+            title: title.into(),
+            artist: artist.into(),
+            track_count: Some(12),
+            year: Some("2023".into()),
+            country: Some("br".into()),
+        }
+    }
+
+    #[test]
+    fn matches_search_results_by_name_loosely() {
+        let response = json!({ "results": [
+            search_result(1, "Barbaro el Urbano Vargas", "Remedios", 17, "2020-02-05"),
+            search_result(2, "Pizeta", "Remedios - EP", 4, "2014-07-21"),
+            search_result(3, "Supercombo", "Remédios", 12, "2023-05-12"),
+        ]});
+        // Accents and case don't matter; the artist and track count do.
+        let found = album_by_name(&response, &hint("REMEDIOS", "supercombo")).unwrap();
+        assert_eq!(found.id, "3");
+        assert_eq!(found.name, "Remédios");
+        assert_eq!(found.artwork_base, BASE);
+        assert_eq!(
+            album_by_name(&response, &hint("Remedios", "Someone Else")),
+            None
+        );
+        let mut wrong_count = hint("Remedios", "Supercombo");
+        wrong_count.track_count = Some(11);
+        assert_eq!(album_by_name(&response, &wrong_count), None);
+        wrong_count.track_count = None;
+        assert_eq!(album_by_name(&response, &wrong_count).unwrap().id, "3");
+        // "- EP" / "- Single" are Apple's, not the album's.
+        let mut ep = hint("Remedios", "Pizeta");
+        ep.track_count = Some(4);
+        assert_eq!(album_by_name(&response, &ep).unwrap().id, "2");
+        assert_eq!(album_by_name(&response, &hint("", "Supercombo")), None);
+    }
+
+    #[test]
+    fn prefers_the_edition_from_the_tagged_year() {
+        let response = json!({ "results": [
+            search_result(1, "Radiohead", "OK Computer", 12, "2017-06-23"),
+            search_result(2, "Radiohead", "OK Computer", 12, "1997-05-21"),
+        ]});
+        let mut h = hint("OK Computer", "Radiohead");
+        h.year = Some("1997".into());
+        assert_eq!(album_by_name(&response, &h).unwrap().id, "2");
+        h.year = Some("2001".into());
+        assert_eq!(
+            album_by_name(&response, &h).unwrap().id,
+            "1",
+            "no such year: first"
+        );
+        h.year = None;
+        assert_eq!(album_by_name(&response, &h).unwrap().id, "1");
+    }
+
+    #[test]
+    fn builds_the_hint_from_tags() {
+        let mut meta = TrackMetadata {
+            version: 0,
+            fingerprint: None,
+            path: String::new(),
+            track_name: None,
+            artist_name: Some("Supercombo".into()),
+            album_name: Some(" Remédios ".into()),
+            album_artist_name: None,
+            duration: None,
+            has_lyrics_tag: false,
+            musicbrainz_release_id: None,
+            musicbrainz_release_group_id: None,
+            musicbrainz_album_artist_id: None,
+            has_cover_art: false,
+            barcode: None,
+            release: crate::metadata::ReleaseTags::default(),
+        };
+        meta.release.track_total = Some(12);
+        meta.release.disc_total = Some(1);
+        meta.release.date = Some("2023-05-12".into());
+        meta.release.release_country = Some("BR".into());
+        let h = NameHint::from_tags(&meta).unwrap();
+        assert_eq!(h, hint("Remédios", "Supercombo"));
+        assert_eq!(h.term(), "Supercombo Remédios");
+
+        meta.album_artist_name = Some("Various Artists".into());
+        meta.release.disc_total = Some(2);
+        meta.release.date = None;
+        meta.release.original_date = Some("1999".into());
+        meta.release.release_country = Some("XW".into());
+        let h = NameHint::from_tags(&meta).unwrap();
+        assert_eq!(h.artist, "Various Artists");
+        assert_eq!(h.track_count, None, "several discs: Apple counts them all");
+        assert_eq!(h.year.as_deref(), Some("1999"));
+        assert_eq!(h.country.as_deref(), Some("xw"));
+
+        meta.album_name = None;
+        assert_eq!(NameHint::from_tags(&meta), None);
     }
 
     #[test]

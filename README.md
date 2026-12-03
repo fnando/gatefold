@@ -8,8 +8,8 @@ you already have.
   the file's lyrics tag, and synced lyrics are written to a `<track>.lrc` sidecar when the
   track doesn't already have one (or has one with plain, untimed lyrics).
 - **Cover art** comes from [Apple Music](https://music.apple.com) when the album can be
-  found there (via its public lookup API, matched by barcode or `MusicBrainz` link; requested
-  at 1500px), falling back to the
+  found there (via its public lookup and search APIs, matched by barcode, `MusicBrainz` link
+  or album title and artist; requested at 1500px), falling back to the
   [Cover Art Archive](https://coverartarchive.org) using the `MusicBrainz` ids in the tags.
   The front cover is embedded in the file and written once per album as `cover.jpg`.
 - **Artist images** come from the artist's public [Apple Music](https://music.apple.com)
@@ -312,7 +312,12 @@ For each discovered track:
    for on Apple Music through the public iTunes Lookup API (`itunes.apple.com/lookup`, no
    key): by the `BARCODE` tag if present, else by the barcode or Apple Music link on the
    `MusicBrainz` release, else by an Apple Music link on any other release in the same
-   release group (one browse request). A match yields the artwork at `…/1500x1500bb.jpg`
+   release group (one browse request), else by name: a Search API query
+   (`itunes.apple.com/search`) for the tagged album artist and title, in the tagged
+   release country's storefront, accepting an album with the same title and artist
+   (ignoring case, accents and punctuation, and Apple's `- EP` / `- Single` suffix) and
+   the same track count for single-disc releases, preferring the edition from the tagged
+   year. A match yields the artwork at `…/1500x1500bb.jpg`
    (capped at Apple's source size), which is the current digital edition's art. Otherwise
    the front cover comes from `coverartarchive.org/release/{id}/front`, falling back to
    `release-group/{id}/front`. The image is cached at `<state-dir>/art/<sha256(release)>.*`
