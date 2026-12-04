@@ -51,10 +51,10 @@ pub(super) fn not_found(what: &str) -> Response {
 }
 
 fn name_of(path: &Path) -> String {
-    path.file_name().map_or_else(
+    crate::paths::display(&path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
-    )
+    ))
 }
 
 fn file_link(path: &Path) -> String {
@@ -312,9 +312,10 @@ fn album_rows(artist: &Path) -> Vec<AlbumRow> {
     album_folders(artist)
         .into_iter()
         .map(|dir| AlbumRow {
-            name: dir
-                .strip_prefix(artist)
-                .map_or_else(|_| name_of(&dir), |p| p.display().to_string()),
+            name: dir.strip_prefix(artist).map_or_else(
+                |_| name_of(&dir),
+                |p| crate::paths::display(&p.display().to_string()),
+            ),
             link: data::album_link(&dir),
             thumb: writer::existing_cover_sidecar(&dir).map(|p| file_link(&p)),
             animated: writer::existing_cover_video(&dir).is_some(),

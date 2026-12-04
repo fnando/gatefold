@@ -815,13 +815,15 @@ fn random_hex(bytes: usize) -> String {
 
 /// Where a path shows in the UI: relative to its library folder.
 pub fn display_path(roots: &[PathBuf], path: &std::path::Path) -> String {
-    roots
-        .iter()
-        .find_map(|root| path.strip_prefix(root).ok())
-        .filter(|rel| !rel.as_os_str().is_empty())
-        .unwrap_or(path)
-        .display()
-        .to_string()
+    crate::paths::display(
+        &roots
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .unwrap_or(path)
+            .display()
+            .to_string(),
+    )
 }
 
 #[cfg(test)]

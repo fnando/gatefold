@@ -353,7 +353,7 @@ pub fn render(rows: &[crate::db::ChangeRow]) -> Vec<String> {
             day = date.to_string();
         }
         let change = &row.change;
-        let artist = change.artist.as_deref().unwrap_or("—");
+        let artist = crate::paths::display(change.artist.as_deref().unwrap_or("—"));
         let source = change
             .source
             .as_deref()
@@ -361,7 +361,7 @@ pub fn render(rows: &[crate::db::ChangeRow]) -> Vec<String> {
         lines.push(format!(
             "  {time}  {artist} · {}: {}{source}",
             change.describe(),
-            short_file(change)
+            crate::paths::display(&short_file(change))
         ));
     }
     lines

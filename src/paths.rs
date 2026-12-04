@@ -9,15 +9,15 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
-/// A folder name as Jellyfin and macOS would agree on it: composed (NFC), with
-/// the private-use characters a Samba server stores for `" * : < > ? \ |`
-/// mapped back, and `/` read as `:` (how macOS shows it).
-pub fn normalize(name: &str) -> String {
-    name.nfc()
+/// A name as macOS shows it: the private-use characters a Samba server
+/// stores for `" * : < > ? \ |` (and for a trailing space or dot) mapped
+/// back. For anything a person reads: a page, a log line.
+pub fn display(name: &str) -> String {
+    name.chars()
         .map(|c| match c {
             '\u{F020}' => '"',
             '\u{F021}' => '*',
-            '\u{F022}' | '/' => ':',
+            '\u{F022}' => ':',
             '\u{F023}' => '<',
             '\u{F024}' => '>',
             '\u{F025}' => '?',
@@ -27,6 +27,15 @@ pub fn normalize(name: &str) -> String {
             '\u{F029}' => '.',
             c => c,
         })
+        .collect()
+}
+
+/// A folder name as Jellyfin and macOS would agree on it: composed (NFC),
+/// [`display`]ed, and `/` read as `:` (how macOS shows it).
+pub fn normalize(name: &str) -> String {
+    display(name)
+        .nfc()
+        .map(|c| if c == '/' { ':' } else { c })
         .collect()
 }
 
@@ -142,6 +151,17 @@ pub fn find_ignoring_case(dir: &Path, name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_samba_names_as_macos_does() {
+        assert_eq!(
+            display("Who Are You Now\u{F025} (2009)"),
+            "Who Are You Now? (2009)"
+        );
+        assert_eq!(display("AC\u{F022}DC/Back in Black"), "AC:DC/Back in Black");
+        assert_eq!(display("Plain"), "Plain");
+        assert_eq!(normalize("AC\u{F022}DC/x"), "AC:DC:x");
+    }
 
     #[test]
     fn finds_names_stored_in_another_unicode_form() {

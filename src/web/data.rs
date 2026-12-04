@@ -416,11 +416,11 @@ pub fn group(rows: &[ChangeRow]) -> Vec<ChangeGroup> {
             .map(|dir| dir.display().to_string());
         let artist = change
             .artist
-            .clone()
-            .unwrap_or_else(|| "Unknown artist".to_string());
+            .as_deref()
+            .map_or_else(|| "Unknown artist".to_string(), crate::paths::display);
         let item = ChangeItem {
             text: change.describe().to_string(),
-            file: changes::short_file(change),
+            file: crate::paths::display(&changes::short_file(change)),
             source: change.source.clone(),
             group: change.kind.group().to_string(),
             kind: change.kind,
@@ -428,12 +428,12 @@ pub fn group(rows: &[ChangeRow]) -> Vec<ChangeGroup> {
             target: if Some(&change.file) == change.artist_dir.as_ref() {
                 Target::ArtistFolder
             } else if Some(&change.file) == change.album_dir.as_ref() {
-                Target::AlbumFolder(
-                    change
+                Target::AlbumFolder(crate::paths::display(
+                    &change
                         .file
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-                )
+                ))
             } else {
                 Target::File
             },
