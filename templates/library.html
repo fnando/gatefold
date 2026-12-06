@@ -4,15 +4,22 @@
 <header class="page-head">
   <div>
     <h1>Library</h1>
-    <div class="totals"><span>{{ total }} artist folder{% if total != 1 %}s{% endif %}</span></div>
+    <div class="totals"><span>{% if shown != total %}{{ shown }} of {% endif %}{{ total }} artist folder{% if total != 1 %}s{% endif %}</span></div>
   </div>
 </header>
+<nav class="filter-bar" aria-label="Missing image">
+  <a class="chip{% if missing.is_empty() %} active{% endif %}" href="{{ self.link("") }}">All</a>
+  {% for (key, label) in chips %}
+  <a class="chip{% if missing == *key %} active{% endif %}" href="{{ self.link(key) }}">{{ label }}</a>
+  {% endfor %}
+</nav>
 <form method="get" action="/library" class="search" role="search">
+  <input type="hidden" name="missing" value="{{ missing }}">
   <input type="search" name="q" value="{{ query }}" placeholder="Artist" aria-label="Artist" autofocus>
   <button type="submit">Search</button>
 </form>
 {% if artists.is_empty() %}
-<div class="card"><p class="empty">No artist folders{% if !query.is_empty() %} match{% endif %}.</p></div>
+<div class="card"><p class="empty">No artist folders{% if !query.is_empty() || !missing.is_empty() %} match{% endif %}.</p></div>
 {% else %}
 <div class="card">
 {% for artist in artists %}

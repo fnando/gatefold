@@ -124,6 +124,55 @@ async fn the_dashboard_and_pages_render() {
 }
 
 #[tokio::test]
+async fn the_library_filters_by_missing_image() {
+    let s = setup("library-filters", "");
+    // AFI has a logo only; Blink-182 has a photo and a backdrop, no logo.
+    let blink = s.library().join("Blink-182");
+    std::fs::create_dir_all(&blink).unwrap();
+    std::fs::write(blink.join("folder.jpg"), b"\xff\xd8photo").unwrap();
+    std::fs::write(blink.join("backdrop.jpg"), b"\xff\xd8backdrop").unwrap();
+
+    let (_, _, body) = send(&s.web, get("/library")).await;
+    assert!(body.contains("AFI") && body.contains("Blink-182"), "{body}");
+    assert!(body.contains("2 artist folders"), "{body}");
+    assert!(!body.contains(" of 2 artist folders"), "{body}");
+
+    let (_, _, body) = send(&s.web, get("/library?missing=logo")).await;
+    assert!(
+        body.contains("Blink-182") && !body.contains("AFI"),
+        "{body}"
+    );
+    assert!(body.contains("1 of 2 artist folders"), "{body}");
+
+    for uri in ["/library?missing=photo", "/library?missing=backdrop"] {
+        let (_, _, body) = send(&s.web, get(uri)).await;
+        assert!(
+            body.contains("AFI") && !body.contains("Blink-182"),
+            "{uri}: {body}"
+        );
+    }
+
+    // The search keeps the filter, and the filter the search.
+    let (_, _, body) = send(&s.web, get("/library?missing=logo&q=afi")).await;
+    assert!(
+        !body.contains("Blink-182") && body.contains("No artist folders match."),
+        "{body}"
+    );
+    assert!(body.contains(r#"name="missing" value="logo""#), "{body}");
+    assert!(body.contains("/library?missing=photo&#38;q=afi"), "{body}");
+
+    // An unknown filter shows everything.
+    let (_, _, body) = send(&s.web, get("/library?missing=bogus")).await;
+    assert!(body.contains("AFI") && body.contains("Blink-182"), "{body}");
+
+    // A skipped image counts as missing.
+    let marker = crate::skip::marker_name(&crate::state::digest_bytes(b"\x89PNGlogo"));
+    std::fs::write(s.library().join("AFI").join(marker), b"").unwrap();
+    let (_, _, body) = send(&s.web, get("/library?missing=logo")).await;
+    assert!(body.contains("AFI"), "{body}");
+}
+
+#[tokio::test]
 async fn nothing_outside_the_library() {
     let s = setup("outside", "");
     let outside = s.root.join("state");

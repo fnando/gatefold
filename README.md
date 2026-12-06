@@ -211,13 +211,14 @@ The web UI:
 - **Changes**: every file gatefold wrote, replaced or marked, filtered by kind or artist,
   each linked to its artist.
 - **Runs**: each run's counts, changes and full log.
-- **Library**: each artist's photo, backdrop, motion backdrop and logo, and each album's cover,
-  animated cover and tracks (with their lyrics state). **Keep**, **Skip** and **Archive** an
-  image (or take a keep or skip back), **Restore** an archived one, **Run on this artist** or
-  album, and **upload** your own: artist images, covers (written as `cover.*` and embedded in
-  every track), animated covers and lyrics (synced ones become the `.lrc`). An upload can be
-  kept (replace runs leave it alone), skip the file it replaces (never written again), or just
-  replace it; the replaced file is archived either way.
+- **Library**: every artist, filtered down to those with **no photo**, **no backdrop** or **no
+  logo** (a skipped image counts as missing); each artist's photo, backdrop, motion backdrop
+  and logo, and each album's cover, animated cover and tracks (with their lyrics state).
+  **Keep**, **Skip** and **Archive** an image (or take a keep or skip back), **Restore** an
+  archived one, **Run on this artist** or album, and **upload** your own: artist images, covers
+  (written as `cover.*` and embedded in every track), animated covers and lyrics (synced ones
+  become the `.lrc`). An upload can be kept (replace runs leave it alone), skip the file it
+  replaces (never written again), or just replace it; the replaced file is archived either way.
 - **Config**: the config file, checked before it's saved (with the settings it changes), and
   every saved version. Changes take effect when `gatefold run` restarts.
 

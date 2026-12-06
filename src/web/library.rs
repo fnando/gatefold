@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -80,6 +81,25 @@ fn size_of(path: &Path) -> String {
 struct LibraryQuery {
     #[serde(default)]
     q: String,
+    /// Only the artists missing this image: `photo`, `backdrop` or `logo`.
+    #[serde(default)]
+    missing: String,
+}
+
+/// The filters on the Library page: query key, label, and the image each
+/// one wants missing.
+const MISSING: &[(&str, &str, ArtistImage)] = &[
+    ("photo", "No photo", ArtistImage::Avatar),
+    ("backdrop", "No backdrop", ArtistImage::Backdrop),
+    ("logo", "No logo", ArtistImage::Logo),
+];
+
+/// The image the `missing` filter checks, if it names one.
+fn missing_kind(key: &str) -> Option<ArtistImage> {
+    MISSING
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, _, kind)| *kind)
 }
 
 struct ArtistRow {
@@ -96,8 +116,23 @@ struct ArtistRow {
 struct LibraryPage {
     csrf: String,
     query: String,
+    missing: String,
+    chips: Vec<(&'static str, &'static str)>,
     artists: Vec<ArtistRow>,
+    /// The artists shown, out of `total` artist folders.
+    shown: usize,
     total: usize,
+}
+
+impl LibraryPage {
+    /// The page with this `missing` filter and the same search.
+    fn link(&self, missing: &str) -> String {
+        let mut link = format!("/library?missing={}", data::encode(missing));
+        if !self.query.is_empty() {
+            let _ = write!(link, "&q={}", data::encode(&self.query));
+        }
+        link
+    }
 }
 
 /// The artist folders: the folders directly in each library folder.
@@ -135,14 +170,16 @@ async fn library_page(
     Query(params): Query<LibraryQuery>,
 ) -> Result<Html<String>, WebError> {
     let query = params.q.clone();
+    let missing = missing_kind(&params.missing);
     let (artists, total) = web
         .with(move |daemon, _| {
             let all = artist_folders(&daemon.roots);
             let total = all.len();
             let wanted = query.to_lowercase();
-            let rows = all
+            let rows: Vec<ArtistRow> = all
                 .into_iter()
                 .filter(|dir| wanted.is_empty() || name_of(dir).to_lowercase().contains(&wanted))
+                .filter(|dir| missing.is_none_or(|kind| skip::present(dir, kind).is_none()))
                 .map(|dir| ArtistRow {
                     name: name_of(&dir),
                     link: data::artist_link(&dir.display().to_string()),
@@ -164,6 +201,12 @@ async fn library_page(
     render(LibraryPage {
         csrf: web.csrf.clone(),
         query: params.q,
+        missing: params.missing,
+        chips: MISSING
+            .iter()
+            .map(|(key, label, _)| (*key, *label))
+            .collect(),
+        shown: artists.len(),
         artists,
         total,
     })
