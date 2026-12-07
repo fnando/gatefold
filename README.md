@@ -403,6 +403,9 @@ its own, so a 600px embedded cover is upgraded while the 1500px `cover.jpg` next
 A cover already at or over the size asked for is left alone whatever the source has, and
 one below it stays when the source has nothing larger: the flag never shrinks a 2500px scan
 to 1500. Kept covers stay, and the previous values are backed up as with `--replace-cover`.
+When the cached art for a release is no larger than the cover in place, the release is looked
+up again, once per run, Apple Music first: covers cached before a source was added, or while
+Apple Music had no match, get another chance. The first track of the album says what was found.
 
 Artist images are the exception, since artists do refresh their photo to match a new album.
 With `--replace-artist-images`, each artist's page is re-resolved and, when the image URL

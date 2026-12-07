@@ -1793,6 +1793,8 @@ struct CoverMemo {
     sidecar_px: HashMap<PathBuf, Option<u32>>,
     /// Album folders whose animated cover was dealt with this run.
     video_dirs: HashSet<PathBuf>,
+    /// Album folders told, this run, that nothing larger than their cover exists.
+    not_larger_dirs: HashSet<PathBuf>,
 }
 
 impl CoverMemo {
@@ -1817,8 +1819,13 @@ enum CoverOutcome {
     /// (`gatefold skip`).
     Rejected,
     /// `--upgrade-cover-art`, but the art available is no larger than the cover
-    /// already there.
-    NotLarger,
+    /// already there. Logged once per album (`first`).
+    NotLarger {
+        first: bool,
+        art_px: Option<u32>,
+        have_px: Option<u32>,
+        source: String,
+    },
     SkippedNothingToDo,
     SkippedByFilter,
     NotFound,
@@ -1866,6 +1873,12 @@ struct CoverWrites {
     upgrade: bool,
 }
 
+impl CoverWrites {
+    fn any(&self) -> bool {
+        self.embed.is_some() || self.sidecar.is_some()
+    }
+}
+
 impl CoverNeed {
     fn of(
         cli: &Cli,
@@ -1897,6 +1910,20 @@ impl CoverNeed {
     /// A cover in place that `--upgrade-cover-art` would replace, given larger art.
     fn small(&self, px: Option<u32>) -> bool {
         px.is_some_and(|px| px < self.target_px)
+    }
+
+    /// A cover in place is up for an upgrade.
+    fn upgrading(&self) -> bool {
+        !self.kept && (self.small(self.embedded_px) || self.small(self.sidecar_px))
+    }
+
+    /// The smallest cover in place that's up for an upgrade.
+    fn smallest(&self) -> Option<u32> {
+        [self.embedded_px, self.sidecar_px]
+            .into_iter()
+            .filter(|&px| !self.kept && self.small(px))
+            .flatten()
+            .min()
     }
 
     /// Whether any art is worth looking up at all.
@@ -1994,35 +2021,14 @@ fn process_cover(
         return Ok(CoverOutcome::SkippedByFilter);
     }
 
-    // Reuse a cached hit; else a within-run miss (so a release without art isn't
-    // re-queried for every track); else look it up. The persisted `.miss` marker is
-    // deliberately ignored here (--new-only and --retry-missed-after consult it
-    // above), so a normal run rechecks it.
-    let (mut art, mut reused) = if state.has_art(&key) {
-        (state.load_art(&key)?, true)
-    } else if cover_misses.misses.contains(&key) {
-        (None, true)
-    } else {
-        let fetched = fetch_cover(services, state, progress, &key, meta, release, group, false)?;
-        if fetched.is_none() {
-            cover_misses.misses.insert(key.clone());
-        }
-        (fetched, false)
-    };
-
-    // The cached cover was skipped here: look it up again (once per run), in case
-    // a different one is available now. A miss keeps the cached image.
-    let rejected = |art: &Option<state::CachedArt>| matches!((folder, art), (Some(dir), Some(art)) if skip::rejects_art(dir, art));
-    if reused
-        && rejected(&art)
-        && cover_misses.rechecked.insert(key.clone())
-        && let Some(fresh) =
-            fetch_cover(services, state, progress, &key, meta, release, group, true)?
-    {
-        art = Some(fresh);
-        reused = false;
-    }
-    if rejected(&art) {
+    let (art, reused) = cover_art_for(
+        (services, state, progress),
+        (&key, meta, release, group),
+        folder,
+        &need,
+        cover_misses,
+    )?;
+    if matches!((folder, &art), (Some(dir), Some(art)) if skip::rejects_art(dir, art)) {
         return Ok(CoverOutcome::Rejected);
     }
 
@@ -2036,8 +2042,19 @@ fn process_cover(
 
     let art_px = imagesize::largest_side(&art.data);
     let writes = need.writes(art_px);
-    if writes.embed.is_none() && writes.sidecar.is_none() {
-        return Ok(CoverOutcome::NotLarger);
+    if !writes.any() {
+        let first =
+            folder.is_some_and(|dir| cover_misses.not_larger_dirs.insert(dir.to_path_buf()));
+        return Ok(CoverOutcome::NotLarger {
+            first,
+            art_px,
+            have_px: need.smallest(),
+            source: if reused {
+                format!("cache, {source}")
+            } else {
+                source
+            },
+        });
     }
 
     let embedded = match writes.embed {
@@ -2069,6 +2086,54 @@ fn process_cover(
         // Art was available but the file already had it — nothing to do.
         Ok(CoverOutcome::SkippedNothingToDo)
     }
+}
+
+/// The art for a release, and whether it came from the cache: a cached hit; else
+/// a within-run miss (so a release without art isn't re-queried for every
+/// track); else a lookup. The persisted `.miss` marker is deliberately ignored
+/// here (--new-only and --retry-missed-after consult it before), so a normal run
+/// rechecks it.
+///
+/// Cached art is looked up again, once per run, when it was skipped in the album
+/// folder (in case a different one is available now) or, under
+/// --upgrade-cover-art, when it's no larger than the cover in place: it may
+/// predate a source (Apple Music) or a better image, or come from a cached miss.
+/// A recheck that finds nothing keeps the cached art.
+fn cover_art_for(
+    (services, state, progress): (&Services, &State, &Progress),
+    (key, meta, release, group): (&str, &TrackMetadata, &str, Option<&str>),
+    folder: Option<&Path>,
+    need: &CoverNeed,
+    memo: &mut CoverMemo,
+) -> Result<(Option<state::CachedArt>, bool)> {
+    let (mut art, mut reused) = if state.has_art(key) {
+        (state.load_art(key)?, true)
+    } else if memo.misses.contains(key) {
+        (None, true)
+    } else {
+        let fetched = fetch_cover(services, state, progress, key, meta, release, group, false)?;
+        if fetched.is_none() {
+            memo.misses.insert(key.to_string());
+        }
+        (fetched, false)
+    };
+
+    let rejected = |art: &state::CachedArt| folder.is_some_and(|dir| skip::rejects_art(dir, art));
+    let not_larger =
+        |art: &state::CachedArt| !need.writes(imagesize::largest_side(&art.data)).any();
+    let again = match &art {
+        Some(art) => (reused && rejected(art)) || (need.upgrading() && not_larger(art)),
+        None => false,
+    };
+    if again
+        && memo.rechecked.insert(key.to_string())
+        && let Some(fresh) =
+            fetch_cover(services, state, progress, key, meta, release, group, true)?
+    {
+        art = Some(fresh);
+        reused = false;
+    }
+    Ok((art, reused))
 }
 
 /// Download the front cover for a release: Apple Music's artwork when the album
@@ -3248,8 +3313,24 @@ fn log_cover(progress: &Progress, name: &str, outcome: &CoverOutcome, dry_run: b
         | CoverOutcome::SkippedNothingToDo
         | CoverOutcome::SkippedByFilter
         | CoverOutcome::Kept
-        | CoverOutcome::NotLarger
-        | CoverOutcome::Rejected => {}
+        | CoverOutcome::Rejected
+        | CoverOutcome::NotLarger { first: false, .. } => {}
+        CoverOutcome::NotLarger {
+            first: true,
+            art_px,
+            have_px,
+            source,
+        } => {
+            let art = art_px.map_or_else(
+                || "a cover of unknown size".to_string(),
+                |px| format!("a {px}px cover"),
+            );
+            let have =
+                have_px.map_or_else(String::new, |px| format!(" than the {px}px one in place"));
+            progress.info(format!(
+                "· {name}: {source} has {art}, nothing larger{have}; cover stays"
+            ));
+        }
         CoverOutcome::NotFound => {
             progress.info(format!("· {name}: cover art not found"));
         }
@@ -3501,7 +3582,7 @@ impl Summary {
             }
             CoverOutcome::NotFound => self.cover_not_found += 1,
             CoverOutcome::Kept => self.cover_kept += 1,
-            CoverOutcome::NotLarger => self.cover_not_larger += 1,
+            CoverOutcome::NotLarger { .. } => self.cover_not_larger += 1,
             CoverOutcome::Rejected => self.cover_rejected += 1,
             CoverOutcome::Applied {
                 embedded,
@@ -3724,7 +3805,10 @@ mod tests {
             ..need(1500)
         };
         assert!(small.any());
+        assert!(small.upgrading());
+        assert_eq!(small.smallest(), Some(600));
         let writes = small.writes(Some(1500));
+        assert!(writes.any());
         assert_eq!((writes.embed, writes.sidecar), (Some(true), Some(true)));
         assert!(writes.upgrade);
 
@@ -3744,6 +3828,8 @@ mod tests {
                 ..need(1500)
             };
             assert!(!big.any(), "{px}");
+            assert!(!big.upgrading());
+            assert_eq!(big.smallest(), None);
             assert!(!big.held_back(false));
             let writes = big.writes(Some(1500));
             assert_eq!((writes.embed, writes.sidecar), (None, None));
@@ -3769,6 +3855,7 @@ mod tests {
             ..need(1500)
         };
         assert!(!kept.any());
+        assert!(!kept.upgrading(), "kept covers aren't up for anything");
         assert!(kept.held_back(false), "the marker held the upgrade back");
         assert!(!need(1500).held_back(false), "nothing to hold back");
         assert!(
