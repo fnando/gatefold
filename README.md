@@ -104,6 +104,8 @@ gatefold [--dir <DIR>] [OPTIONS]
 | `--dry-run` | Do everything a run would, but change no music file, folder or Jellyfin; report what would change ("would embed cover", "would replace folder.jpg"). Lookups and downloads are still cached. |
 | `--replace-lyrics` | Overwrite an existing embedded lyrics tag (backing up the previous value). |
 | `--replace-cover` | Overwrite an existing embedded cover and `cover.jpg` sidecar (backing up the previous values), e.g. to upgrade to Apple Music's larger artwork. |
+| `--cover-art-size <PX>` | Side of the cover art to fetch, in pixels (default `1500`): Apple Music's `<PX>x<PX>` rendition, capped at the original's size, and the Cover Art Archive thumbnail that fits it (250, 500 or 1200px; larger sizes get the 1200px one). Part of the cover cache key, so changing it fetches again. |
+| `--upgrade-cover-art` | Replace an embedded cover or `cover.jpg` smaller than `--cover-art-size` with a larger one, when one is available. Only ever goes up: a cover is never swapped for smaller or same-sized art (a 2500px cover stays at 2500), kept covers stay, and the previous values are backed up as with `--replace-cover`. |
 | `--replace-artist-images` | Overwrite an artist folder's `folder.jpg` / `backdrop.jpg` / motion backdrop / `logo.png` when the artist's image has changed; the previous files are kept, dated, in `.gatefold-archive/` (`primary/`, `backdrops/` and `logos/`). |
 | `--artist-refresh-after <DURATION>` | With `--replace-artist-images`, don't re-check an artist's page if it was last checked within this long ago (`30d`, `12h`, `90m`, `45s`, `2w`). Missing images are still written. |
 | `--apple-url <URL>` | Use this Apple Music artist page (e.g. `https://music.apple.com/ca/artist/dead-fish/95758598`) for the one album artist under `--dir`, when `MusicBrainz` and Wikidata have no Apple Music link (or the wrong one). It's remembered in the state directory, so later runs keep using it, and this run replaces the artist's images as `--replace-artist-images` would. |
@@ -193,8 +195,8 @@ Each `[jobs.<name>]` runs on its own `interval` (none: only when asked), in para
 others, and never overlaps itself: a job whose run takes longer
 than its interval starts again when that run ends. A job's options override `[general]`:
 `new_only`, `miss_only`, `only` (`"lyrics"`, `"covers"` or `"artist_images"`), `replace`,
-`write_nfo`, `verify`, `artist_images`, `artist_videos`, `cover_videos`, `retry_missed_after`
-and `artist_refresh_after`. Without any jobs, nothing runs on its own: everything runs when you
+`write_nfo`, `verify`, `artist_images`, `artist_videos`, `cover_videos`, `upgrade_cover_art`,
+`retry_missed_after` and `artist_refresh_after`. Without any jobs, nothing runs on its own: everything runs when you
 ask, from the web UI.
 
 Parallel jobs don't get in each other's way: requests to each service (lrclib, `MusicBrainz`,
@@ -393,6 +395,14 @@ they're versioned by timestamp, so repeated replace runs keep a history you can 
 from. `--replace-cover` also replaces the folder's `cover.jpg` (snapshotted under the first
 track that triggers it); a synced `.lrc` sidecar and a `folder.jpg` used as album cover are
 never touched (an unsynced `.lrc` is archived and replaced, as above).
+
+`--upgrade-cover-art` is the gentler version: it replaces only covers smaller than
+`--cover-art-size` (1500px by default), and only with larger art. Sizes are read from the
+JPEG/PNG headers of the embedded cover and of the folder's `cover.*`, and each is judged on
+its own, so a 600px embedded cover is upgraded while the 1500px `cover.jpg` next to it stays.
+A cover already at or over the size asked for is left alone whatever the source has, and
+one below it stays when the source has nothing larger: the flag never shrinks a 2500px scan
+to 1500. Kept covers stay, and the previous values are backed up as with `--replace-cover`.
 
 Artist images are the exception, since artists do refresh their photo to match a new album.
 With `--replace-artist-images`, each artist's page is re-resolved and, when the image URL

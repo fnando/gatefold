@@ -1,4 +1,4 @@
-use crate::writer::{tag_has_front_cover, tag_has_lyrics};
+use crate::writer::{front_cover_px, tag_has_front_cover, tag_has_lyrics};
 use anyhow::{Context, Result};
 use lofty::prelude::*;
 use lofty::read_from_path;
@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 
 /// Bumped whenever the set of extracted fields changes, so cached entries from
 /// an older build are re-parsed instead of silently missing new data.
-pub const CURRENT_VERSION: u32 = 6;
+pub const CURRENT_VERSION: u32 = 7;
 
 /// Cheap identity of a file's contents: its modification time and size, both
 /// from a single `stat`. A cached snapshot whose fingerprint no longer matches
@@ -74,6 +74,10 @@ pub struct TrackMetadata {
     /// Whether the file already embeds a front-cover picture.
     #[serde(default)]
     pub has_cover_art: bool,
+    /// The larger side, in pixels, of the embedded front cover, when it's a JPEG
+    /// or PNG whose header could be read (what `--upgrade-cover-art` compares).
+    #[serde(default)]
+    pub cover_art_px: Option<u32>,
     /// Release barcode (UPC/EAN) as tagged, used to find the album on Apple Music.
     #[serde(default)]
     pub barcode: Option<String>,
@@ -201,6 +205,7 @@ pub fn extract(path: &Path) -> Result<TrackMetadata> {
         .or_else(|| string_tag(tag, ItemKey::MusicBrainzArtistId))
         .and_then(|v| first_mbid(&v));
     let has_cover_art = tag.is_some_and(tag_has_front_cover);
+    let cover_art_px = tag.and_then(front_cover_px);
     let barcode = string_tag(tag, ItemKey::Barcode);
     let release = tag.map_or_default(release_tags);
 
@@ -218,6 +223,7 @@ pub fn extract(path: &Path) -> Result<TrackMetadata> {
         musicbrainz_release_group_id,
         musicbrainz_album_artist_id,
         has_cover_art,
+        cover_art_px,
         barcode,
         release,
     })
@@ -352,6 +358,7 @@ mod tests {
             musicbrainz_release_group_id: None,
             musicbrainz_album_artist_id: None,
             has_cover_art: false,
+            cover_art_px: None,
             barcode: None,
             release: ReleaseTags::default(),
         };
@@ -397,6 +404,7 @@ mod tests {
             musicbrainz_release_group_id: None,
             musicbrainz_album_artist_id: None,
             has_cover_art: false,
+            cover_art_px: None,
             barcode: None,
             release: ReleaseTags::default(),
         };

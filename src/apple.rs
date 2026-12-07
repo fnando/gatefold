@@ -30,11 +30,16 @@ const POLICY: Policy<'static> = Policy {
     default_wait_secs: (60, 10),
     throttle_statuses: &[403, 429, 503],
 };
-/// `<w>x<h>bb` fits inside the box, capped at the source size (smaller covers
-/// come as they are). 1500px is plenty on any screen, and the cover is
-/// embedded in every track, so Apple's 3000–4000px originals would cost
-/// several megabytes per track.
-pub const COVER_RENDITION: &str = "1500x1500bb.jpg";
+/// The cover side asked for by default (`--cover-art-size`): 1500px is plenty
+/// on any screen, and the cover is embedded in every track, so Apple's
+/// 3000–4000px originals would cost several megabytes per track.
+pub const DEFAULT_COVER_PX: u32 = 1500;
+
+/// Apple's `<px>x<px>bb.jpg` rendition: fits inside the box, capped at the
+/// source size (smaller covers come as they are).
+pub fn cover_rendition(px: u32) -> String {
+    format!("{px}x{px}bb.jpg")
+}
 
 /// An album as returned by the Lookup API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,10 +364,13 @@ pub fn asset_base(url: &str) -> Option<String> {
     is_rendition.then(|| base.to_string())
 }
 
-/// An artwork URL cached with the size asked for then, asking for today's
-/// [`COVER_RENDITION`] instead (unchanged when it isn't a rendition URL).
-fn current_rendition(url: &str) -> String {
-    asset_base(url).map_or_else(|| url.to_string(), |base| rendition(&base, COVER_RENDITION))
+/// An artwork URL cached with the size asked for then, asking for `px` (today's
+/// `--cover-art-size`) instead (unchanged when it isn't a rendition URL).
+fn current_rendition(url: &str, px: u32) -> String {
+    asset_base(url).map_or_else(
+        || url.to_string(),
+        |base| rendition(&base, &cover_rendition(px)),
+    )
 }
 
 pub fn rendition(base: &str, spec: &str) -> String {
@@ -401,13 +409,14 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
     group: Option<&str>,
     tagged_barcode: Option<&str>,
     hint: Option<&NameHint>,
+    px: u32,
     recheck: bool,
 ) -> Result<Option<ReleaseArt>> {
     if !recheck
         && let Some(mut art) = state.load_release_art::<ReleaseArt>(release)?
         && art.version == RELEASE_ART_VERSION
     {
-        art.artwork_url = current_rendition(&art.artwork_url);
+        art.artwork_url = current_rendition(&art.artwork_url, px);
         return Ok(Some(art));
     }
 
@@ -445,7 +454,7 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
             version: RELEASE_ART_VERSION,
             album_id: album.id,
             album_name: album.name,
-            artwork_url: rendition(&album.artwork_base, COVER_RENDITION),
+            artwork_url: rendition(&album.artwork_base, &cover_rendition(px)),
             via: via.to_string(),
         };
         state.save_release_art(release, &art)?;
@@ -658,7 +667,7 @@ mod tests {
         );
         assert_eq!(asset_base(BASE), None);
         assert_eq!(
-            rendition(BASE, COVER_RENDITION),
+            rendition(BASE, &cover_rendition(DEFAULT_COVER_PX)),
             format!("{BASE}/1500x1500bb.jpg")
         );
     }
@@ -666,14 +675,19 @@ mod tests {
     #[test]
     fn cached_artwork_urls_ask_for_todays_size() {
         assert_eq!(
-            current_rendition(&format!("{BASE}/4000x4000bb.jpg")),
+            current_rendition(&format!("{BASE}/4000x4000bb.jpg"), 1500),
             format!("{BASE}/1500x1500bb.jpg")
         );
         assert_eq!(
-            current_rendition(&format!("{BASE}/1500x1500bb.jpg")),
-            format!("{BASE}/1500x1500bb.jpg")
+            current_rendition(&format!("{BASE}/1500x1500bb.jpg"), 2000),
+            format!("{BASE}/2000x2000bb.jpg"),
+            "a new --cover-art-size asks for that size"
         );
-        assert_eq!(current_rendition(BASE), BASE, "not a rendition: as is");
+        assert_eq!(
+            current_rendition(BASE, 1500),
+            BASE,
+            "not a rendition: as is"
+        );
     }
 
     #[test]
@@ -784,6 +798,7 @@ mod tests {
             musicbrainz_release_group_id: None,
             musicbrainz_album_artist_id: None,
             has_cover_art: false,
+            cover_art_px: None,
             barcode: None,
             release: crate::metadata::ReleaseTags::default(),
         };

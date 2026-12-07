@@ -846,6 +846,7 @@ pub(crate) mod tests {
             musicbrainz_release_group_id: None,
             musicbrainz_album_artist_id: None,
             has_cover_art: false,
+            cover_art_px: None,
             barcode: None,
             release: crate::metadata::ReleaseTags {
                 track_number: number,

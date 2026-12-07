@@ -91,6 +91,24 @@ pub struct Cli {
     #[arg(long)]
     pub replace_cover: bool,
 
+    /// Side, in pixels, of the cover art to fetch: Apple Music's `PXxPX` rendition
+    /// (capped at the original's size) and the Cover Art Archive thumbnail that
+    /// fits it (250, 500 or 1200px; anything larger gets the 1200px one).
+    #[arg(
+        long,
+        value_name = "PX",
+        default_value_t = crate::apple::DEFAULT_COVER_PX,
+        value_parser = clap::value_parser!(u32).range(100..=4000)
+    )]
+    pub cover_art_size: u32,
+
+    /// Replace an embedded cover or `cover.jpg` smaller than --cover-art-size when a
+    /// larger one is available. Only ever goes up: a cover is never swapped for a
+    /// smaller or same-sized one, and kept covers stay. The previous values are
+    /// snapshotted as with --replace-cover.
+    #[arg(long)]
+    pub upgrade_cover_art: bool,
+
     /// Replace an artist folder's `folder.jpg` / `backdrop.jpg` / motion backdrop /
     /// `logo.png` when the artist's image has changed since it was written. The
     /// previous files are kept, dated, in the artist folder's hidden
@@ -682,6 +700,25 @@ mod tests {
             Cli::try_parse_from(["gatefold", "skip", "--file", "a", "b"]).is_err(),
             "one image per --file"
         );
+    }
+
+    #[test]
+    fn cover_art_size_is_a_sensible_number_of_pixels() {
+        let cli = Cli::try_parse_from(["gatefold"]).unwrap();
+        assert_eq!(cli.cover_art_size, 1500);
+        assert!(!cli.upgrade_cover_art);
+        let cli = Cli::try_parse_from([
+            "gatefold",
+            "--cover-art-size",
+            "2000",
+            "--upgrade-cover-art",
+        ])
+        .unwrap();
+        assert_eq!(cli.cover_art_size, 2000);
+        assert!(cli.upgrade_cover_art);
+        assert!(Cli::try_parse_from(["gatefold", "--cover-art-size", "50"]).is_err());
+        assert!(Cli::try_parse_from(["gatefold", "--cover-art-size", "9000"]).is_err());
+        assert!(Cli::try_parse_from(["gatefold", "--cover-art-size", "big"]).is_err());
     }
 
     #[test]

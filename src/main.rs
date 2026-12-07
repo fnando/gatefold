@@ -13,6 +13,7 @@ mod daemon;
 mod db;
 mod events;
 mod folders;
+mod imagesize;
 mod jellyfin;
 mod keep;
 mod lock;
@@ -50,7 +51,7 @@ use progress::Progress;
 use revision::Revisions;
 use scanner::Track;
 use state::{State, digest_for, digest_str};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1107,6 +1108,8 @@ struct Services {
     videos: bool,
     /// Animated album covers are wanted and ffmpeg is available.
     cover_videos: bool,
+    /// The cover side asked for (`--cover-art-size`), in pixels.
+    cover_px: u32,
 }
 
 impl Services {
@@ -1143,13 +1146,16 @@ impl Services {
             wikidata: wikidata::Client::new(cli.user_agent(), delay),
             videos: videos && ffmpeg,
             cover_videos: cover_videos && ffmpeg,
+            cover_px: cli.cover_art_size,
         }
     }
 }
 
-/// The cover cache key variant: bumped when the sources or sizes change so that
-/// earlier caches are re-fetched rather than reused.
-const COVER_CACHE_VARIANT: &str = "apple-1500|front-1200";
+/// The cover cache key variant: the sources and the size asked for, so a change
+/// there re-fetches (`apple-1500|front-1200` by default).
+fn cover_cache_variant(px: u32) -> String {
+    format!("apple-{px}|{}", coverart::front_variant(px))
+}
 
 /// Lyrics and cover art, track by track. Also notes every album artist seen, for
 /// the artist-images pass that follows.
@@ -1783,8 +1789,22 @@ struct CoverMemo {
     /// Releases whose cached art was skipped and has been looked up again this
     /// run, for a different image.
     rechecked: HashSet<String>,
+    /// The size of each album folder's `cover.*`, for `--upgrade-cover-art`.
+    sidecar_px: HashMap<PathBuf, Option<u32>>,
     /// Album folders whose animated cover was dealt with this run.
     video_dirs: HashSet<PathBuf>,
+}
+
+impl CoverMemo {
+    /// The larger side of the album folder's `cover.*`, read once per folder
+    /// (and noted when a run replaces it).
+    fn sidecar_px(&mut self, dir: &Path) -> Option<u32> {
+        *self.sidecar_px.entry(dir.to_path_buf()).or_insert_with(|| {
+            writer::existing_cover_sidecar(dir)
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| imagesize::largest_side(&bytes))
+        })
+    }
 }
 
 /// What happened to a track's cover art.
@@ -1796,6 +1816,9 @@ enum CoverOutcome {
     /// The only cover available is one skipped in the album folder
     /// (`gatefold skip`).
     Rejected,
+    /// `--upgrade-cover-art`, but the art available is no larger than the cover
+    /// already there.
+    NotLarger,
     SkippedNothingToDo,
     SkippedByFilter,
     NotFound,
@@ -1804,7 +1827,117 @@ enum CoverOutcome {
         sidecar: writer::Write,
         reused: bool,
         source: String,
+        /// The art's size when a write upgraded a smaller cover.
+        upgraded: Option<u32>,
     },
+}
+
+/// What a track's cover art needs, worked out before any art is in hand.
+///
+/// With --replace-cover we (re)write even when a cover is already present —
+/// unless a keep marker covers the album: then a missing cover is still
+/// written, but an existing one is never replaced. A skipped `cover.*` is up
+/// for replacement on any run, keep marker or not. With --upgrade-cover-art,
+/// a cover smaller than --cover-art-size is up for replacement too, but only
+/// by a larger one: that's decided once the art is in hand (see [`Self::writes`]).
+#[allow(clippy::struct_excessive_bools)] // what the run asked and what's in place, as flags
+struct CoverNeed {
+    /// `--cover-art-size`: what an upgrade aims for.
+    target_px: u32,
+    /// A keep marker covers the album: covers in place stay.
+    kept: bool,
+    /// `--replace-cover` (not kept) or a skipped `cover.*`: rewrite what's there.
+    replace: bool,
+    /// The track is in a folder a `cover.*` can go in.
+    has_folder: bool,
+    embed_missing: bool,
+    sidecar_missing: bool,
+    /// Sizes of the covers in place, when `--upgrade-cover-art` is on.
+    embedded_px: Option<u32>,
+    sidecar_px: Option<u32>,
+}
+
+/// What [`CoverNeed::writes`] decided, with art in hand: `Some(replace)` is a
+/// write (and the `replace` to pass the writer), `None` leaves the cover alone.
+struct CoverWrites {
+    embed: Option<bool>,
+    sidecar: Option<bool>,
+    /// At least one of the writes upgrades a smaller cover.
+    upgrade: bool,
+}
+
+impl CoverNeed {
+    fn of(
+        cli: &Cli,
+        root: &Path,
+        target_px: u32,
+        folder: Option<&Path>,
+        meta: &TrackMetadata,
+        memo: &mut CoverMemo,
+    ) -> Self {
+        let kept = folder.is_some_and(|dir| keep::cover(dir, root));
+        let skipped = folder.is_some_and(skip::cover);
+        let replace = (cli.replace_cover && !kept) || skipped;
+        let upgrade = cli.upgrade_cover_art && !replace;
+        Self {
+            target_px,
+            kept,
+            replace,
+            has_folder: folder.is_some(),
+            embed_missing: !meta.has_cover_art,
+            sidecar_missing: folder.is_some_and(|dir| !writer::folder_has_cover(dir)),
+            embedded_px: if upgrade { meta.cover_art_px } else { None },
+            sidecar_px: match folder {
+                Some(dir) if upgrade => memo.sidecar_px(dir),
+                _ => None,
+            },
+        }
+    }
+
+    /// A cover in place that `--upgrade-cover-art` would replace, given larger art.
+    fn small(&self, px: Option<u32>) -> bool {
+        px.is_some_and(|px| px < self.target_px)
+    }
+
+    /// Whether any art is worth looking up at all.
+    fn any(&self) -> bool {
+        self.embed_missing
+            || self.sidecar_missing
+            || self.replace
+            || (!self.kept && (self.small(self.embedded_px) || self.small(self.sidecar_px)))
+    }
+
+    /// Nothing to do, and only because a keep marker holds a replace back.
+    fn held_back(&self, replace_asked: bool) -> bool {
+        self.kept && (replace_asked || self.small(self.embedded_px) || self.small(self.sidecar_px))
+    }
+
+    /// The writes to make with art of `art_px` in hand. An upgrade only goes up:
+    /// a cover in place is replaced by strictly larger art, never by smaller or
+    /// same-sized art.
+    fn writes(&self, art_px: Option<u32>) -> CoverWrites {
+        let larger_than =
+            |px: Option<u32>| matches!((art_px, px), (Some(new), Some(old)) if new > old);
+        let decide = |missing: bool, px: Option<u32>| {
+            if missing || self.replace {
+                Some((self.replace, false))
+            } else if !self.kept && self.small(px) && larger_than(px) {
+                Some((true, true))
+            } else {
+                None
+            }
+        };
+        let embed = decide(self.embed_missing, self.embedded_px);
+        let sidecar = self
+            .has_folder
+            .then(|| decide(self.sidecar_missing, self.sidecar_px))
+            .flatten();
+        CoverWrites {
+            embed: embed.map(|(replace, _)| replace),
+            sidecar: sidecar.map(|(replace, _)| replace),
+            upgrade: embed.is_some_and(|(_, up)| up) || sidecar.is_some_and(|(_, up)| up),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1833,17 +1966,9 @@ fn process_cover(
         .filter(|s| !s.trim().is_empty());
 
     let folder = path.parent();
-    // With --replace-cover we (re)write even when a cover is already present —
-    // unless a keep marker covers the album: then a missing cover is still
-    // written, but an existing one is never replaced. A skipped `cover.*` is up
-    // for replacement on any run, keep marker or not.
-    let kept = folder.is_some_and(|dir| keep::cover(dir, root));
-    let skipped = folder.is_some_and(skip::cover);
-    let replace = (cli.replace_cover && !kept) || skipped;
-    let need_embed = !meta.has_cover_art || replace;
-    let need_sidecar = folder.is_some_and(|dir| !writer::folder_has_cover(dir) || replace);
-    if !need_embed && !need_sidecar {
-        return Ok(if cli.replace_cover && kept {
+    let need = CoverNeed::of(cli, root, services.cover_px, folder, meta, cover_misses);
+    if !need.any() {
+        return Ok(if need.held_back(cli.replace_cover) {
             CoverOutcome::Kept
         } else {
             CoverOutcome::SkippedNothingToDo
@@ -1853,7 +1978,10 @@ fn process_cover(
     // The art cache is keyed by release id (plus the source/size variant, so a
     // change there re-fetches), shared across every track on the release — only
     // the first track of an album hits the network.
-    let key = digest_str(&format!("{release}:{COVER_CACHE_VARIANT}"));
+    let key = digest_str(&format!(
+        "{release}:{}",
+        cover_cache_variant(services.cover_px)
+    ));
 
     // --new-only: only brand-new releases. --miss-only: only previously-recorded misses.
     if cli.new_only && state.has_cover_state(&key) {
@@ -1906,14 +2034,25 @@ fn process_cover(
         .clone()
         .unwrap_or_else(|| "cover art archive".to_string());
 
-    let embedded = if need_embed {
-        writer::embed_cover(path, &art, replace, cli.verify, Some(backup), cli.dry_run)?
-    } else {
-        writer::Write::Skipped
+    let art_px = imagesize::largest_side(&art.data);
+    let writes = need.writes(art_px);
+    if writes.embed.is_none() && writes.sidecar.is_none() {
+        return Ok(CoverOutcome::NotLarger);
+    }
+
+    let embedded = match writes.embed {
+        Some(replace) => {
+            writer::embed_cover(path, &art, replace, cli.verify, Some(backup), cli.dry_run)?
+        }
+        None => writer::Write::Skipped,
     };
-    let sidecar = match folder {
-        Some(dir) if need_sidecar => {
-            writer::write_cover_sidecar(dir, &art, replace, Some(backup), cli.dry_run)?
+    let sidecar = match (folder, writes.sidecar) {
+        (Some(dir), Some(replace)) => {
+            let write = writer::write_cover_sidecar(dir, &art, replace, Some(backup), cli.dry_run)?;
+            if write.happened() {
+                cover_misses.sidecar_px.insert(dir.to_path_buf(), art_px);
+            }
+            write
         }
         _ => writer::Write::Skipped,
     };
@@ -1924,6 +2063,7 @@ fn process_cover(
             sidecar,
             reused,
             source,
+            upgraded: art_px.filter(|_| writes.upgrade),
         })
     } else {
         // Art was available but the file already had it — nothing to do.
@@ -1959,6 +2099,7 @@ fn fetch_cover(
         group,
         meta.barcode.as_deref(),
         apple::NameHint::from_tags(meta).as_ref(),
+        services.cover_px,
         recheck,
     )?;
     let mut found = None;
@@ -1970,12 +2111,13 @@ fn fetch_cover(
 
     if found.is_none() {
         let client = &services.cover;
-        let mut image = match client.front("release", release, progress)? {
+        let variant = coverart::front_variant(services.cover_px);
+        let mut image = match client.front("release", release, variant, progress)? {
             coverart::Fetched::Found(image) => Some(image),
             coverart::Fetched::NotFound => None,
         };
         if let (None, Some(group)) = (&image, group) {
-            image = match client.front("release-group", group, progress)? {
+            image = match client.front("release-group", group, variant, progress)? {
                 coverart::Fetched::Found(image) => Some(image),
                 coverart::Fetched::NotFound => None,
             };
@@ -2183,6 +2325,7 @@ fn fetch_cover_video(
         group,
         meta.barcode.as_deref(),
         apple::NameHint::from_tags(meta).as_ref(),
+        services.cover_px,
         false,
     )?;
     let master = match album {
@@ -3105,6 +3248,7 @@ fn log_cover(progress: &Progress, name: &str, outcome: &CoverOutcome, dry_run: b
         | CoverOutcome::SkippedNothingToDo
         | CoverOutcome::SkippedByFilter
         | CoverOutcome::Kept
+        | CoverOutcome::NotLarger
         | CoverOutcome::Rejected => {}
         CoverOutcome::NotFound => {
             progress.info(format!("· {name}: cover art not found"));
@@ -3114,27 +3258,33 @@ fn log_cover(progress: &Progress, name: &str, outcome: &CoverOutcome, dry_run: b
             sidecar,
             reused,
             source,
+            upgraded,
         } => {
             let mut parts = Vec::new();
             match embedded {
                 writer::Write::Created => {
                     parts.push(format!("{} cover", act(dry_run, "embedded", "embed")));
                 }
-                writer::Write::Replaced => {
-                    parts.push(format!(
-                        "{} embedded cover",
-                        act(dry_run, "replaced", "replace")
-                    ));
-                }
+                writer::Write::Replaced => parts.push(match upgraded {
+                    Some(px) => format!(
+                        "{} embedded cover to {px}px",
+                        act(dry_run, "upgraded", "upgrade")
+                    ),
+                    None => format!("{} embedded cover", act(dry_run, "replaced", "replace")),
+                }),
                 writer::Write::Skipped => {}
             }
             match sidecar {
                 writer::Write::Created => {
                     parts.push(format!("{} cover.jpg", act(dry_run, "wrote", "write")));
                 }
-                writer::Write::Replaced => {
-                    parts.push(format!("{} cover.jpg", act(dry_run, "replaced", "replace")));
-                }
+                writer::Write::Replaced => parts.push(match upgraded {
+                    Some(px) => format!(
+                        "{} cover.jpg to {px}px",
+                        act(dry_run, "upgraded", "upgrade")
+                    ),
+                    None => format!("{} cover.jpg", act(dry_run, "replaced", "replace")),
+                }),
                 writer::Write::Skipped => {}
             }
             if parts.is_empty() {
@@ -3282,8 +3432,11 @@ struct Summary {
     replaced_cover: u64,
     wrote_cover_sidecar: u64,
     replaced_cover_sidecar: u64,
+    upgraded_cover: u64,
+    upgraded_cover_sidecar: u64,
     cover_skipped: u64,
     cover_kept: u64,
+    cover_not_larger: u64,
     cover_rejected: u64,
     cover_not_found: u64,
     cover_errors: u64,
@@ -3348,19 +3501,25 @@ impl Summary {
             }
             CoverOutcome::NotFound => self.cover_not_found += 1,
             CoverOutcome::Kept => self.cover_kept += 1,
+            CoverOutcome::NotLarger => self.cover_not_larger += 1,
             CoverOutcome::Rejected => self.cover_rejected += 1,
             CoverOutcome::Applied {
-                embedded, sidecar, ..
+                embedded,
+                sidecar,
+                upgraded,
+                ..
             } => {
-                match embedded {
-                    writer::Write::Created => self.embedded_cover += 1,
-                    writer::Write::Replaced => self.replaced_cover += 1,
-                    writer::Write::Skipped => {}
+                match (embedded, upgraded) {
+                    (writer::Write::Created, _) => self.embedded_cover += 1,
+                    (writer::Write::Replaced, Some(_)) => self.upgraded_cover += 1,
+                    (writer::Write::Replaced, None) => self.replaced_cover += 1,
+                    (writer::Write::Skipped, _) => {}
                 }
-                match sidecar {
-                    writer::Write::Created => self.wrote_cover_sidecar += 1,
-                    writer::Write::Replaced => self.replaced_cover_sidecar += 1,
-                    writer::Write::Skipped => {}
+                match (sidecar, upgraded) {
+                    (writer::Write::Created, _) => self.wrote_cover_sidecar += 1,
+                    (writer::Write::Replaced, Some(_)) => self.upgraded_cover_sidecar += 1,
+                    (writer::Write::Replaced, None) => self.replaced_cover_sidecar += 1,
+                    (writer::Write::Skipped, _) => {}
                 }
             }
         }
@@ -3511,23 +3670,28 @@ impl Summary {
     fn print_cover(&self, progress: &Progress, d: bool) {
         progress.info("cover art:");
         progress.info(format!(
-            "  {} {} cover(s), {} {}",
+            "  {} {} cover(s), {} {}, {} {}",
             act(d, "embedded", "embed"),
             self.embedded_cover,
             act(d, "replaced", "replace"),
-            self.replaced_cover
+            self.replaced_cover,
+            act(d, "upgraded", "upgrade"),
+            self.upgraded_cover
         ));
         progress.info(format!(
-            "  {} {} cover.jpg sidecar(s), {} {}",
+            "  {} {} cover.jpg sidecar(s), {} {}, {} {}",
             act(d, "wrote", "write"),
             self.wrote_cover_sidecar,
             act(d, "replaced", "replace"),
-            self.replaced_cover_sidecar
+            self.replaced_cover_sidecar,
+            act(d, "upgraded", "upgrade"),
+            self.upgraded_cover_sidecar
         ));
         progress.info(format!(
-            "  skipped {}, kept {}, rejected {}, not found {}, errors {}",
+            "  skipped {}, kept {}, not larger {}, rejected {}, not found {}, errors {}",
             self.cover_skipped,
             self.cover_kept,
+            self.cover_not_larger,
             self.cover_rejected,
             self.cover_not_found,
             self.cover_errors
@@ -3538,6 +3702,106 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn need(target_px: u32) -> CoverNeed {
+        CoverNeed {
+            target_px,
+            kept: false,
+            replace: false,
+            has_folder: true,
+            embed_missing: false,
+            sidecar_missing: false,
+            embedded_px: None,
+            sidecar_px: None,
+        }
+    }
+
+    #[test]
+    fn an_upgrade_only_goes_up() {
+        let small = CoverNeed {
+            embedded_px: Some(600),
+            sidecar_px: Some(600),
+            ..need(1500)
+        };
+        assert!(small.any());
+        let writes = small.writes(Some(1500));
+        assert_eq!((writes.embed, writes.sidecar), (Some(true), Some(true)));
+        assert!(writes.upgrade);
+
+        // Art no larger than what's there, or of unknown size, changes nothing.
+        for art_px in [Some(600), Some(500), None] {
+            let writes = small.writes(art_px);
+            assert_eq!((writes.embed, writes.sidecar), (None, None), "{art_px:?}");
+            assert!(!writes.upgrade);
+        }
+
+        // A cover already at (or over) the size asked for isn't looked at,
+        // however small the art available is.
+        for px in [1500, 2500] {
+            let big = CoverNeed {
+                embedded_px: Some(px),
+                sidecar_px: Some(px),
+                ..need(1500)
+            };
+            assert!(!big.any(), "{px}");
+            assert!(!big.held_back(false));
+            let writes = big.writes(Some(1500));
+            assert_eq!((writes.embed, writes.sidecar), (None, None));
+        }
+
+        // Each cover is judged on its own size.
+        let mixed = CoverNeed {
+            embedded_px: Some(600),
+            sidecar_px: Some(1500),
+            ..need(1500)
+        };
+        let writes = mixed.writes(Some(1200));
+        assert_eq!((writes.embed, writes.sidecar), (Some(true), None));
+        assert!(writes.upgrade);
+    }
+
+    #[test]
+    fn kept_and_missing_covers_under_an_upgrade() {
+        let kept = CoverNeed {
+            kept: true,
+            embedded_px: Some(600),
+            sidecar_px: Some(600),
+            ..need(1500)
+        };
+        assert!(!kept.any());
+        assert!(kept.held_back(false), "the marker held the upgrade back");
+        assert!(!need(1500).held_back(false), "nothing to hold back");
+        assert!(
+            CoverNeed {
+                kept: true,
+                ..need(1500)
+            }
+            .held_back(true),
+            "--replace-cover held back"
+        );
+
+        // A kept album still gets a missing cover, as on any run.
+        let missing = CoverNeed {
+            kept: true,
+            embed_missing: true,
+            sidecar_px: Some(600),
+            ..need(1500)
+        };
+        assert!(missing.any());
+        let writes = missing.writes(Some(600));
+        assert_eq!((writes.embed, writes.sidecar), (Some(false), None));
+        assert!(!writes.upgrade);
+
+        // --replace-cover rewrites regardless of size; it's not an upgrade.
+        let replace = CoverNeed {
+            replace: true,
+            ..need(1500)
+        };
+        assert!(replace.any());
+        let writes = replace.writes(Some(1500));
+        assert_eq!((writes.embed, writes.sidecar), (Some(true), Some(true)));
+        assert!(!writes.upgrade);
+    }
 
     #[test]
     fn a_cached_answer_without_synced_lyrics_is_asked_again() {

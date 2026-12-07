@@ -162,6 +162,15 @@ pub fn tag_has_front_cover(tag: &Tag) -> bool {
         .any(|p| p.pic_type() == PictureType::CoverFront)
 }
 
+/// The larger side, in pixels, of the embedded front cover, when its header
+/// can be read (JPEG or PNG).
+pub fn front_cover_px(tag: &Tag) -> Option<u32> {
+    tag.pictures()
+        .iter()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .and_then(|p| crate::imagesize::largest_side(p.data()))
+}
+
 /// True when the folder already contains a recognized cover-art image.
 pub fn folder_has_cover(dir: &Path) -> bool {
     COVER_FILENAMES
@@ -695,6 +704,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_embedded_covers_size_comes_from_its_header() {
+        use lofty::tag::TagType;
+        let picture = |pic_type, data: Vec<u8>| {
+            Picture::unchecked(data)
+                .pic_type(pic_type)
+                .mime_type(MimeType::Jpeg)
+                .build()
+        };
+        let jpg = fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sample.jpg"
+        ))
+        .unwrap();
+        let (w, h) = crate::imagesize::dimensions(&jpg).unwrap();
+        let mut tag = Tag::new(TagType::VorbisComments);
+        assert_eq!(front_cover_px(&tag), None, "no picture");
+        tag.push_picture(picture(PictureType::Other, jpg.clone()));
+        assert_eq!(front_cover_px(&tag), None, "not the front cover");
+        tag.push_picture(picture(PictureType::CoverFront, jpg));
+        assert_eq!(front_cover_px(&tag), Some(w.max(h)));
+        let mut unreadable = Tag::new(TagType::VorbisComments);
+        unreadable.push_picture(picture(PictureType::CoverFront, b"not an image".to_vec()));
+        assert_eq!(front_cover_px(&unreadable), None);
     }
 
     #[test]

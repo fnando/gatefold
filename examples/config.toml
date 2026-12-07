@@ -15,6 +15,8 @@ replace = ["artist_images"]             # replace what changed at the source: tr
                                         # "lyrics", "covers", "artist_images" (kept files stay)
 artist_videos = true                    # motion backdrops (needs ffmpeg)
 cover_videos = true                     # animated album covers, cover.mp4 (needs ffmpeg)
+cover_art_size = 1500                   # side of the covers fetched, in pixels
+upgrade_cover_art = false               # replace covers smaller than that by larger ones
 retry_missed_after = "7d"               # don't look up a "not found" again within this
 artist_refresh_after = "30d"            # with --replace-artist-images: re-check an artist this often
 # state_dir = "~/.local/share/gatefold" # caches, backups and gatefold.db

@@ -24,6 +24,7 @@
               <button hx-post="/actions/run" hx-vals='{"only": "cover"}' hx-target="#status" hx-swap="outerHTML">Covers only</button>
               <button hx-post="/actions/run" hx-vals='{"only": "artist"}' hx-target="#status" hx-swap="outerHTML">Artist images only</button>
               <button hx-post="/actions/run" hx-vals='{"replace_cover": "1"}' hx-target="#status" hx-swap="outerHTML" hx-confirm="Replace covers that differ from the current source?">Replace covers</button>
+              <button hx-post="/actions/run" hx-vals='{"upgrade_cover_art": "1"}' hx-target="#status" hx-swap="outerHTML" hx-confirm="Replace covers smaller than the configured size with larger ones, where available?">Upgrade covers</button>
               <button hx-post="/actions/run" hx-vals='{"replace_artist_images": "1"}' hx-target="#status" hx-swap="outerHTML" hx-confirm="Replace artist images that changed at the source? The old ones are archived.">Replace artist images</button>
               <button hx-post="/actions/run" hx-vals='{"replace_lyrics": "1"}' hx-target="#status" hx-swap="outerHTML" hx-confirm="Replace embedded lyrics?">Replace lyrics</button>
             </div>

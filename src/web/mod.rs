@@ -228,6 +228,8 @@ struct RunForm {
     #[serde(default)]
     replace_cover: Option<String>,
     #[serde(default)]
+    upgrade_cover_art: Option<String>,
+    #[serde(default)]
     replace_artist_images: Option<String>,
     #[serde(default)]
     only: Option<String>,
@@ -240,6 +242,7 @@ impl RunForm {
             dry_run: on(&self.dry_run),
             replace_lyrics: on(&self.replace_lyrics),
             replace_cover: on(&self.replace_cover),
+            upgrade_cover_art: on(&self.upgrade_cover_art),
             replace_artist_images: on(&self.replace_artist_images),
             only: self
                 .only
