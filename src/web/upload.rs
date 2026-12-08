@@ -126,7 +126,7 @@ async fn upload(
             let state = Cache::new(&daemon.state_dir)?;
             let written = match target {
                 Target::Artist(kind) => artist_image(&at, kind, fields.file, existing)?,
-                Target::Cover => cover(&state, &at, fields.file, existing)?,
+                Target::Cover => cover(&at, fields.file, existing)?,
                 Target::CoverVideo => cover_video(&at, fields.file, existing)?,
                 Target::Lyrics => lyrics(&state, &at, fields.file, &fields.text)?,
             };
@@ -235,27 +235,18 @@ fn artist_image(
 }
 
 /// `cover.*` in the album folder, and the front cover of every track in it.
-fn cover(
-    state: &Cache,
-    dir: &Path,
-    file: Option<(String, Vec<u8>)>,
-    existing: Existing,
-) -> Result<PathBuf> {
+fn cover(dir: &Path, file: Option<(String, Vec<u8>)>, existing: Existing) -> Result<PathBuf> {
     let art = image(file, false)?;
     let current = writer::existing_cover_sidecar(dir);
     before(current.as_deref(), existing)?;
-    // Archive the current `cover.*` (the tracks' embedded covers are backed up
+    // Archive the current `cover.*` (the tracks' embedded covers are archived
     // as on any replace).
     if let Some(current) = &current {
         let digest = revision::file_digest(current)?;
-        Revisions::new().archive(
-            &dir.join(writer::ARCHIVE_DIR).join("covers"),
-            current,
-            &digest,
-        )?;
+        Revisions::new().archive(&writer::covers_archive_dir(dir), current, &digest)?;
     }
-    writer::write_cover_sidecar(dir, &art, true, None, false)?;
-    embed_cover_in_tracks(state, dir, &art)?;
+    writer::write_cover_sidecar(dir, &art, true, &Revisions::new(), false)?;
+    crate::album_archive::embed_cover_in_tracks(dir, &art)?;
     let written = writer::existing_cover_sidecar(dir).context("the upload wasn't written")?;
     after(&written, existing)?;
     Ok(written)
@@ -267,13 +258,9 @@ fn cover_video(dir: &Path, file: Option<(String, Vec<u8>)>, existing: Existing) 
     before(current.as_deref(), existing)?;
     if let Some(current) = &current {
         let digest = revision::file_digest(current)?;
-        Revisions::new().archive(
-            &dir.join(writer::ARCHIVE_DIR).join("covers"),
-            current,
-            &digest,
-        )?;
+        Revisions::new().archive(&writer::covers_archive_dir(dir), current, &digest)?;
     }
-    writer::write_cover_video(dir, &art, true, None, false)?;
+    writer::write_cover_video(dir, &art, true, &Revisions::new(), false)?;
     let written = writer::existing_cover_video(dir).context("the upload wasn't written")?;
     after(&written, existing)?;
     Ok(written)
@@ -319,26 +306,6 @@ fn lyrics(
     writer::write_lyrics_tag(path, &plain, true, false, Some(&backup), false)?;
     backup.finish()?;
     Ok(written)
-}
-
-/// Embed `art` as the front cover of every track in album folder `dir`
-/// (the previous covers backed up, as on any replace).
-pub(super) fn embed_cover_in_tracks(state: &Cache, dir: &Path, art: &CachedArt) -> Result<()> {
-    for track in crate::album_archive::tracks(dir) {
-        let abs = std::fs::canonicalize(&track).unwrap_or_else(|_| track.clone());
-        let digest = digest_for(&abs);
-        let backup = Backup::new(state.backup_root(), &digest, &track);
-        writer::embed_cover(&track, art, true, false, Some(&backup), false)?;
-        backup.finish()?;
-    }
-    Ok(())
-}
-
-/// An image file as art to embed.
-pub(super) fn art_of(path: &Path) -> Result<CachedArt> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let (ext, mime) = image_type(&data).context("not a JPEG or PNG image")?;
-    Ok(CachedArt::uploaded(ext, mime, data))
 }
 
 #[cfg(test)]

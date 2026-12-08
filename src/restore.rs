@@ -4,9 +4,9 @@
 //! image loses any skip marker of its own. `--keep` also writes its keep
 //! marker, so replace runs leave it alone.
 
-use crate::archive;
 use crate::revision::{self, Revisions};
 use crate::writer::{ARCHIVE_DIR, ArtistImage};
+use crate::{album_archive, archive, scanner, writer};
 use crate::{keep, skip};
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -128,113 +128,257 @@ pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<Resto
 
 /// What `gatefold restore` was pointed at.
 pub enum Target<'a> {
-    /// `--dir`: an artist folder, whose archive is listed to choose from.
+    /// `--dir`: an artist or album folder, whose archive is listed to choose from.
     Dir(&'a Path),
     /// `--file`: an archived file, restored directly.
     File(&'a Path),
 }
 
-/// `gatefold restore --dir <artist>` lists the folder's archive and asks which
-/// one to restore; `gatefold restore --file <archived file>` restores it directly.
-/// With `keep`, the restored file also gets its keep marker. Returns the artist
-/// folder when a file was restored.
-pub fn run(target: &Target, keep: bool) -> Result<Option<PathBuf>> {
+/// What `gatefold restore` restored, for Jellyfin to hear about.
+pub enum Done {
+    /// An artist file, in this artist folder.
+    Artist(PathBuf),
+    /// An album file, in this album folder.
+    Album(PathBuf),
+    Nothing,
+}
+
+/// An archived file to restore, with the folder it belongs to.
+enum Found {
+    Artist(PathBuf, Entry),
+    Album(PathBuf, album_archive::Entry),
+}
+
+/// `gatefold restore --dir <folder>` lists the artist or album folder's archive
+/// and asks which one to restore; `gatefold restore --file <archived file>`
+/// restores it directly. With `keep`, the restored file also gets its keep
+/// marker.
+pub fn run(target: &Target, keep: bool) -> Result<Done> {
     let revisions = Revisions::new();
-    let (dir, entry) = match *target {
+    let found = match *target {
         Target::File(path) => {
             crate::paths::require_file(path, Some("use --dir to choose from a folder"))?;
-            let kind = kind_of(path).context(format!(
-            "{} is not an archived artist file (expected <artist>/{ARCHIVE_DIR}/<primary|backdrops|logos>/<file>)",
-            path.display()
-        ))?;
-            let dir = artist_dir_of(path)
-                .context(format!("{} is not inside {ARCHIVE_DIR}/", path.display()))?
-                .to_path_buf();
-            (
-                dir,
-                Entry {
+            if let Some(kind) = kind_of(path) {
+                let dir = artist_dir_of(path)
+                    .context(format!("{} is not inside {ARCHIVE_DIR}/", path.display()))?;
+                let entry = Entry {
                     kind,
                     path: path.to_path_buf(),
-                },
-            )
+                };
+                Found::Artist(dir.to_path_buf(), entry)
+            } else if let Some(dir) = album_archive::album_dir_of(path)
+                && let Some(entry) = album_archive::entry(dir, path)
+            {
+                Found::Album(dir.to_path_buf(), entry)
+            } else {
+                bail!(
+                    "{} is not an archived artist file or album cover (expected \
+                     <artist>/{ARCHIVE_DIR}/<primary|backdrops|logos>/<file> or \
+                     <album>/{ARCHIVE_DIR}/covers/<file>)",
+                    path.display()
+                );
+            }
         }
         Target::Dir(path) => {
             crate::paths::require_dir(path, Some("use --file to restore one archived file"))?;
-            let entries = list(path)?;
-            if entries.is_empty() {
-                println!("nothing archived in {}", path.join(ARCHIVE_DIR).display());
-                return Ok(None);
-            }
             let stdin = std::io::stdin();
-            let Some(entry) = choose(path, &entries, &mut stdin.lock(), &mut std::io::stdout())?
-            else {
-                println!("nothing restored");
-                return Ok(None);
-            };
-            (path.to_path_buf(), entry)
+            let mut input = stdin.lock();
+            let mut output = std::io::stdout();
+            if scanner::dir_has_audio(path) {
+                let entries = album_archive::list(path);
+                if entries.is_empty() {
+                    println!("nothing archived in {}", path.join(ARCHIVE_DIR).display());
+                    return Ok(Done::Nothing);
+                }
+                let items = album_items(path, &entries);
+                let Some(i) = choose(path, "album files", &items, &mut input, &mut output)? else {
+                    println!("nothing restored");
+                    return Ok(Done::Nothing);
+                };
+                Found::Album(path.to_path_buf(), entries[i].clone())
+            } else {
+                let entries = list(path)?;
+                if entries.is_empty() {
+                    println!("nothing archived in {}", path.join(ARCHIVE_DIR).display());
+                    return Ok(Done::Nothing);
+                }
+                let items = artist_items(path, &entries);
+                let Some(i) = choose(path, "artist files", &items, &mut input, &mut output)? else {
+                    println!("nothing restored");
+                    return Ok(Done::Nothing);
+                };
+                Found::Artist(path.to_path_buf(), entries[i].clone())
+            }
         }
     };
 
-    let restored = restore(&dir, &entry, &revisions)?;
-    let name = |p: &Path| p.strip_prefix(&dir).unwrap_or(p).display().to_string();
+    match found {
+        Found::Artist(dir, entry) => {
+            let restored = restore(&dir, &entry, &revisions)?;
+            let name = |p: &Path| p.strip_prefix(&dir).unwrap_or(p).display().to_string();
+            println!(
+                "✓ restored {} as {}",
+                entry.path.file_name().unwrap_or_default().to_string_lossy(),
+                name(&restored.current)
+            );
+            if let Some((previous, archived)) = &restored.replaced {
+                println!("  {} skipped and archived as {archived}", name(previous));
+            }
+            crate::record_file_change(crate::changes::Kind::Restored, &restored.current);
+            if keep {
+                let marker = keep::mark_artist_image(&dir, entry.kind)?;
+                println!("  kept ({})", name(marker.path()));
+            } else if !keep::artist_image(&dir, entry.kind) {
+                println!("  run with --keep to stop --replace-artist-images from replacing it");
+            }
+            Ok(Done::Artist(dir))
+        }
+        Found::Album(dir, entry) => {
+            restore_album(&dir, &entry, &revisions, keep)?;
+            Ok(Done::Album(dir))
+        }
+    }
+}
+
+/// Bring an archived album file back: a cover is written as `cover.<ext>` and
+/// embedded in every track again (the cover it replaces is skipped and
+/// archived), an animated cover as `cover.mp4`, lyrics as the track's `.lrc`.
+/// With `keep`, a cover also gets its keep marker. Returns the restored file.
+fn restore_album(
+    dir: &Path,
+    entry: &album_archive::Entry,
+    revisions: &Revisions,
+    keep: bool,
+) -> Result<PathBuf> {
+    let restored = album_archive::restore(dir, entry, revisions)?;
+    let name = |p: &Path| p.strip_prefix(dir).unwrap_or(p).display().to_string();
     println!(
         "✓ restored {} as {}",
         entry.path.file_name().unwrap_or_default().to_string_lossy(),
         name(&restored.current)
     );
     if let Some((previous, archived)) = &restored.replaced {
-        println!("  {} skipped and archived as {archived}", name(previous));
+        let what = match entry.kind {
+            album_archive::Kind::Lyrics(_) => "archived",
+            _ => "skipped and archived",
+        };
+        println!("  {} {what} as {}", name(previous), name(archived));
+    }
+    if entry.kind == album_archive::Kind::Cover {
+        let art = album_archive::art_of(&restored.current)?;
+        let tracks = album_archive::embed_cover_in_tracks(dir, &art)?;
+        println!("  embedded in {tracks} track(s)");
     }
     crate::record_file_change(crate::changes::Kind::Restored, &restored.current);
-    if keep {
-        let marker = keep::mark_artist_image(&dir, entry.kind)?;
-        println!("  kept ({})", name(marker.path()));
-    } else if !keep::artist_image(&dir, entry.kind) {
-        println!("  run with --keep to stop --replace-artist-images from replacing it");
+    if !matches!(entry.kind, album_archive::Kind::Lyrics(_)) {
+        if keep {
+            let kept = keep::mark_file(&restored.current)?;
+            println!("  kept ({})", name(kept.marker.path()));
+        } else if !keep::file_is_kept(&restored.current) {
+            println!("  run with --keep to stop --replace-cover from replacing it");
+        }
     }
-    Ok(Some(dir))
+    Ok(restored.current)
 }
 
-/// Print the numbered archive of artist folder `dir` and read a choice. `None`
-/// on an empty answer or end of input.
+/// A line of the restore menu.
+struct MenuItem {
+    /// The heading it's listed under: the kind and what's current.
+    group: String,
+    name: String,
+    size: u64,
+    /// Its contents are skipped in the folder.
+    skipped: bool,
+}
+
+fn item(dir: &Path, group: String, path: &Path) -> MenuItem {
+    MenuItem {
+        group,
+        name: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        size: fs::metadata(path).map_or(0, |m| m.len()),
+        skipped: revision::file_digest(path)
+            .is_ok_and(|digest| dir.join(skip::marker_name(&digest)).is_file()),
+    }
+}
+
+/// The current file of a kind, relative to `dir`, or `none`.
+fn current_name(dir: &Path, current: Option<PathBuf>) -> String {
+    current.map_or_else(
+        || "none".to_string(),
+        |p| p.strip_prefix(dir).unwrap_or(&p).display().to_string(),
+    )
+}
+
+fn artist_items(dir: &Path, entries: &[Entry]) -> Vec<MenuItem> {
+    entries
+        .iter()
+        .map(|entry| {
+            let kind = entry.kind;
+            let group = format!(
+                "{} (current: {})",
+                label(kind),
+                current_name(dir, kind.existing(dir))
+            );
+            item(&kind.target_dir(dir), group, &entry.path)
+        })
+        .collect()
+}
+
+fn album_items(dir: &Path, entries: &[album_archive::Entry]) -> Vec<MenuItem> {
+    entries
+        .iter()
+        .map(|entry| {
+            let group = match &entry.kind {
+                album_archive::Kind::Cover => format!(
+                    "Cover (current: {})",
+                    current_name(dir, writer::existing_cover_sidecar(dir))
+                ),
+                album_archive::Kind::CoverVideo => format!(
+                    "Animated cover (current: {})",
+                    current_name(dir, writer::existing_cover_video(dir))
+                ),
+                album_archive::Kind::Lyrics(stem) => format!("Lyrics: {stem}"),
+            };
+            item(dir, group, &entry.path)
+        })
+        .collect()
+}
+
+/// Print the numbered archive (`what`: "artist files" / "album files") of
+/// folder `dir` and read a choice: the index into `items`. `None` on an empty
+/// answer or end of input.
 fn choose(
     dir: &Path,
-    entries: &[Entry],
+    what: &str,
+    items: &[MenuItem],
     input: &mut impl BufRead,
     output: &mut impl Write,
-) -> Result<Option<Entry>> {
-    writeln!(output, "Archived artist files in {}:", dir.display())?;
+) -> Result<Option<usize>> {
+    writeln!(output, "Archived {what} in {}:", dir.display())?;
     let mut last = None;
-    for (i, entry) in entries.iter().enumerate() {
-        let kind = entry.kind;
-        if last != Some(kind) {
-            let current = kind.existing(dir).map_or_else(
-                || "none".to_string(),
-                |p| p.strip_prefix(dir).unwrap_or(&p).display().to_string(),
-            );
-            writeln!(output, "\n  {} (current: {current})", label(kind))?;
-            last = Some(kind);
+    for (i, item) in items.iter().enumerate() {
+        if last != Some(&item.group) {
+            writeln!(output, "\n  {}", item.group)?;
+            last = Some(&item.group);
         }
-        let size = fs::metadata(&entry.path).map_or(0, |m| m.len());
-        let skipped = revision::file_digest(&entry.path).is_ok_and(|digest| {
-            kind.target_dir(dir)
-                .join(skip::marker_name(&digest))
-                .is_file()
-        });
         writeln!(
             output,
             "  {:>3}) {}  {}{}",
             i + 1,
-            entry.path.file_name().unwrap_or_default().to_string_lossy(),
-            human_size(size),
-            if skipped { "  (skipped)" } else { "" }
+            item.name,
+            human_size(item.size),
+            if item.skipped { "  (skipped)" } else { "" }
         )?;
     }
     loop {
         write!(
             output,
             "\nRestore which? [1-{}, empty to cancel]: ",
-            entries.len()
+            items.len()
         )?;
         output.flush()?;
         let mut line = String::new();
@@ -246,7 +390,7 @@ fn choose(
             return Ok(None);
         }
         match answer.parse::<usize>() {
-            Ok(n) if (1..=entries.len()).contains(&n) => return Ok(Some(entries[n - 1].clone())),
+            Ok(n) if (1..=items.len()).contains(&n) => return Ok(Some(n - 1)),
             _ => writeln!(output, "  `{answer}` isn't one of the numbers above")?,
         }
     }
@@ -390,6 +534,99 @@ mod tests {
     }
 
     #[test]
+    fn an_album_cover_comes_back_into_the_folder_and_its_tracks() {
+        let dir =
+            std::env::temp_dir().join(format!("gatefold-restore-album-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let covers = writer::covers_archive_dir(&dir);
+        fs::create_dir_all(&covers).unwrap();
+        let old = fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sample.jpg"
+        ))
+        .unwrap();
+        let new = fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sample.png"
+        ))
+        .unwrap();
+        let track = dir.join("01. Song.flac");
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/joint-credit.flac"
+            ),
+            &track,
+        )
+        .unwrap();
+        let revisions = Revisions::new();
+        let date = revisions.date();
+        // The album has `new` everywhere; `old` is archived from an earlier replace.
+        fs::write(dir.join("cover.png"), &new).unwrap();
+        writer::embed_cover(
+            &track,
+            &crate::state::CachedArt::new("png", &new),
+            true,
+            false,
+            &revisions,
+            false,
+        )
+        .unwrap();
+        fs::write(covers.join("cover-2026-01-31.jpg"), &old).unwrap();
+
+        // Listed under the album's menu.
+        let entries = album_archive::list(&dir);
+        let items = album_items(&dir, &entries);
+        assert_eq!(items[0].group, "Cover (current: cover.png)");
+        assert_eq!(items[0].name, "cover-2026-01-31.jpg");
+        let mut out = Vec::new();
+        let picked = choose(&dir, "album files", &items, &mut "1\n".as_bytes(), &mut out).unwrap();
+        assert_eq!(picked, Some(0));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .starts_with("Archived album files in"),
+            "the album heading"
+        );
+
+        // Restored by file: back as cover.jpg and in the track; the replaced
+        // one skipped and archived.
+        let path = covers.join("cover-2026-01-31.jpg");
+        let entry = album_archive::entry(&dir, &path).unwrap();
+        assert_eq!(album_archive::album_dir_of(&path), Some(dir.as_path()));
+        let restored = restore_album(&dir, &entry, &revisions, true).unwrap();
+        assert_eq!(restored, dir.join("cover.jpg"));
+        assert_eq!(fs::read(&restored).unwrap(), old);
+        assert!(!dir.join("cover.png").exists());
+        assert_eq!(
+            fs::read(covers.join(format!("cover-{date}.png"))).unwrap(),
+            new,
+            "the replaced cover is archived"
+        );
+        assert!(skip::rejects(&dir, &new), "and skipped");
+        let tagged = lofty::read_from_path(&track).unwrap();
+        let tag = lofty::prelude::TaggedFileExt::primary_tag(&tagged).unwrap();
+        let embedded = tag
+            .pictures()
+            .iter()
+            .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
+            .unwrap();
+        assert_eq!(
+            embedded.data(),
+            old.as_slice(),
+            "embedded in the track again"
+        );
+        assert!(
+            keep::file_is_kept(&restored),
+            "--keep wrote the cover's marker"
+        );
+
+        // Not an artist file: the artist code doesn't claim it.
+        assert_eq!(kind_of(&path), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn choosing_reads_a_number_and_retries_on_nonsense() {
         let dir = artist("choose");
         let archive = dir.join(ARCHIVE_DIR);
@@ -397,21 +634,35 @@ mod tests {
         fs::write(archive.join("backdrops/backdrop-2026-02-01.jpg"), b"b").unwrap();
         let entries = list(&dir).unwrap();
 
+        let items = artist_items(&dir, &entries);
         let mut out = Vec::new();
-        let picked = choose(&dir, &entries, &mut "9\nx\n2\n".as_bytes(), &mut out).unwrap();
-        assert_eq!(picked.unwrap().kind, ArtistImage::Backdrop);
+        let picked = choose(
+            &dir,
+            "artist files",
+            &items,
+            &mut "9\nx\n2\n".as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(entries[picked.unwrap()].kind, ArtistImage::Backdrop);
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("Avatar (current: none)"), "{out}");
         assert!(out.contains("`9` isn't one of the numbers above"), "{out}");
 
         let mut sink = Vec::new();
         assert!(
-            choose(&dir, &entries, &mut "\n".as_bytes(), &mut sink)
-                .unwrap()
-                .is_none()
+            choose(
+                &dir,
+                "artist files",
+                &items,
+                &mut "\n".as_bytes(),
+                &mut sink
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            choose(&dir, &entries, &mut "".as_bytes(), &mut sink)
+            choose(&dir, "artist files", &items, &mut "".as_bytes(), &mut sink)
                 .unwrap()
                 .is_none()
         );

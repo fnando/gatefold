@@ -85,9 +85,9 @@ pub struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_videos: Option<bool>,
     /// Replace covers smaller than `cover_art_size` by larger ones
-    /// (`--upgrade-cover-art`).
+    /// (`--upgrade-cover`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub upgrade_cover_art: Option<bool>,
+    pub upgrade_cover: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_missed_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,7 +135,7 @@ impl Job {
             self.artist_videos.map(|on| !on),
         );
         set(&mut cli.skip_cover_videos, self.cover_videos.map(|on| !on));
-        set(&mut cli.upgrade_cover_art, self.upgrade_cover_art);
+        set(&mut cli.upgrade_cover, self.upgrade_cover);
         if let Some(after) = self.retry_missed_after.as_deref() {
             cli.retry_missed_after = parse_duration(after).ok();
         }
@@ -194,8 +194,8 @@ pub struct General {
     /// Side of the cover art fetched, in pixels (`--cover-art-size`).
     pub cover_art_size: u32,
     /// Replace covers smaller than `cover_art_size` by larger ones, when there
-    /// are any (`--upgrade-cover-art`).
-    pub upgrade_cover_art: bool,
+    /// are any (`--upgrade-cover`).
+    pub upgrade_cover: bool,
     /// `7d`, `12h`, …; unset: retry on every run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_missed_after: Option<String>,
@@ -217,7 +217,7 @@ impl Default for General {
             artist_videos: true,
             cover_videos: true,
             cover_art_size: crate::apple::DEFAULT_COVER_PX,
-            upgrade_cover_art: false,
+            upgrade_cover: false,
             retry_missed_after: None,
             artist_refresh_after: None,
         }
@@ -488,7 +488,7 @@ impl Config {
         cli.replace_artist_images |= replace.includes(Replaceable::ArtistImages);
         cli.skip_artist_videos |= !self.general.artist_videos;
         cli.skip_cover_videos |= !self.general.cover_videos;
-        cli.upgrade_cover_art |= self.general.upgrade_cover_art;
+        cli.upgrade_cover |= self.general.upgrade_cover;
         if !given("cover_art_size") {
             cli.cover_art_size = self.general.cover_art_size;
         }
@@ -700,7 +700,7 @@ mod tests {
              replace = true
              cover_videos = false
              cover_art_size = 2000
-             upgrade_cover_art = true
+             upgrade_cover = true
              artist_refresh_after = \"30d\"
              retry_missed_after = \"7d\"",
         )
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(cli.dir, PathBuf::from("/music"));
         assert_eq!(cli.delay_ms, 500);
         assert_eq!(cli.cover_art_size, 2000);
-        assert!(cli.upgrade_cover_art);
+        assert!(cli.upgrade_cover);
         assert!(cli.write_nfo);
         assert!(cli.skip_cover_videos);
         assert!(cli.verify);
@@ -788,7 +788,7 @@ mod tests {
              miss_only = true
              retry_missed_after = \"1d\"
              artist_images = false
-             upgrade_cover_art = true
+             upgrade_cover = true
              verify = false",
         )
         .unwrap();
@@ -816,8 +816,8 @@ mod tests {
         );
         let missed = cli_for("missed");
         assert!(missed.miss_only && missed.skip_artist_images && !missed.verify);
-        assert!(missed.upgrade_cover_art, "the job turns it on");
-        assert!(!new.upgrade_cover_art, "the others don't");
+        assert!(missed.upgrade_cover, "the job turns it on");
+        assert!(!new.upgrade_cover, "the others don't");
         assert_eq!(
             missed.retry_missed_after,
             Some(std::time::Duration::from_hours(24))

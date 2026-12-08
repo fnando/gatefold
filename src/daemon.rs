@@ -33,7 +33,7 @@ pub struct Options {
     #[serde(default)]
     pub replace_cover: bool,
     #[serde(default)]
-    pub upgrade_cover_art: bool,
+    pub upgrade_cover: bool,
     #[serde(default)]
     pub replace_artist_images: bool,
     /// `lyrics`, `cover` or `artist`: only that part.
@@ -279,7 +279,7 @@ impl Daemon {
         cli.dry_run |= options.dry_run;
         cli.replace_lyrics |= options.replace_lyrics;
         cli.replace_cover |= options.replace_cover;
-        cli.upgrade_cover_art |= options.upgrade_cover_art;
+        cli.upgrade_cover |= options.upgrade_cover;
         cli.replace_artist_images |= options.replace_artist_images;
         match options.only.as_deref() {
             Some("lyrics") => cli.lyrics_only = true,
@@ -570,7 +570,7 @@ mod tests {
         let options = Options {
             dry_run: true,
             replace_cover: true,
-            upgrade_cover_art: true,
+            upgrade_cover: true,
             only: Some("cover".into()),
             ..Options::default()
         };
@@ -584,7 +584,7 @@ mod tests {
             },
         );
         assert_eq!(cli.dir, PathBuf::from("/music/AFI"));
-        assert!(cli.dry_run && cli.replace_cover && cli.upgrade_cover_art && cli.cover_only);
+        assert!(cli.dry_run && cli.replace_cover && cli.upgrade_cover && cli.cover_only);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

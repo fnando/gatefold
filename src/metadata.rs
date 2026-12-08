@@ -75,7 +75,7 @@ pub struct TrackMetadata {
     #[serde(default)]
     pub has_cover_art: bool,
     /// The larger side, in pixels, of the embedded front cover, when it's a JPEG
-    /// or PNG whose header could be read (what `--upgrade-cover-art` compares).
+    /// or PNG whose header could be read (what `--upgrade-cover` compares).
     #[serde(default)]
     pub cover_art_px: Option<u32>,
     /// Release barcode (UPC/EAN) as tagged, used to find the album on Apple Music.

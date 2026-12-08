@@ -827,18 +827,17 @@ async fn restore_album_action(
         .with(move |daemon, _| {
             let restored = crate::album_archive::restore(&album, &entry, &Revisions::new())?;
             if entry.kind == crate::album_archive::Kind::Cover {
-                let state = crate::state::State::new(&daemon.state_dir)?;
-                let art = super::upload::art_of(&restored)?;
-                super::upload::embed_cover_in_tracks(&state, &album, &art)?;
+                let art = crate::album_archive::art_of(&restored.current)?;
+                crate::album_archive::embed_cover_in_tracks(&album, &art)?;
             }
-            record(daemon, Kind::Restored, &restored);
+            record(daemon, Kind::Restored, &restored.current);
             if keep_it {
-                keep::mark_file(&restored)?;
-                record(daemon, Kind::Kept, &restored);
+                keep::mark_file(&restored.current)?;
+                record(daemon, Kind::Kept, &restored.current);
             }
             Ok(format!(
                 "Restored {}{}.",
-                name_of(&restored),
+                name_of(&restored.current),
                 if keep_it { " and kept it" } else { "" }
             ))
         })

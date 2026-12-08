@@ -107,7 +107,7 @@ pub struct Cli {
     /// smaller or same-sized one, and kept covers stay. The previous values are
     /// snapshotted as with --replace-cover.
     #[arg(long)]
-    pub upgrade_cover_art: bool,
+    pub upgrade_cover: bool,
 
     /// Replace an artist folder's `folder.jpg` / `backdrop.jpg` / motion backdrop /
     /// `logo.png` when the artist's image has changed since it was written. The
@@ -280,13 +280,14 @@ pub enum Command {
         #[arg(long)]
         undo: bool,
     },
-    /// Move an artist file into its artist folder's `.gatefold-archive/`,
-    /// dated, as `--replace-artist-images` would. The file is skipped first
-    /// (see `skip`), so later runs write a different image once one is
-    /// available, never this one. `restore` brings it back.
+    /// Move an artist file or album cover into its folder's `.gatefold-archive/`,
+    /// dated, as a replace run would. The file is skipped first (see `skip`), so
+    /// later runs write a different image once one is available, never this
+    /// one. `restore` brings it back.
     Archive {
         /// Artist files (`folder.jpg`, `backdrop.jpg`, `backdrops/backdrop.mp4`,
-        /// `logo.png`). Repeat for several.
+        /// `logo.png`) or album covers (`cover.jpg`, `cover.mp4`). Repeat for
+        /// several.
         #[arg(long = "file", value_parser = crate::paths::parse, value_name = "FILE", required = true)]
         files: Vec<PathBuf>,
     },
@@ -377,12 +378,12 @@ pub enum Command {
         #[arg(long, value_parser = crate::paths::parse, value_name = "DIR", required = true)]
         dir: PathBuf,
     },
-    /// Bring back an artist file from an artist folder's `.gatefold-archive/`.
-    /// The file it replaces is skipped (see `skip`) and archived. With the
-    /// Jellyfin server set, Jellyfin is told to show it.
+    /// Bring back an artist file or album cover from its folder's
+    /// `.gatefold-archive/`. The file it replaces is skipped (see `skip`) and
+    /// archived. With the Jellyfin server set, Jellyfin is told to show it.
     Restore {
-        /// Artist folder: list what's in its `.gatefold-archive/` and ask which
-        /// one to restore.
+        /// Artist or album folder: list what's in its `.gatefold-archive/` and ask
+        /// which one to restore.
         #[arg(
             long,
             value_parser = crate::paths::parse,
@@ -392,13 +393,13 @@ pub enum Command {
         )]
         dir: Option<PathBuf>,
 
-        /// A file in an artist folder's `.gatefold-archive/`, restored without
-        /// asking.
+        /// A file in an artist or album folder's `.gatefold-archive/`, restored
+        /// without asking. A cover is embedded in the album's tracks again too.
         #[arg(long, value_parser = crate::paths::parse, value_name = "FILE")]
         file: Option<PathBuf>,
 
         /// Also keep the restored file (see `keep`), so `--replace-artist-images`
-        /// never replaces it.
+        /// / `--replace-cover` never replace it.
         #[arg(long)]
         keep: bool,
 
@@ -706,16 +707,11 @@ mod tests {
     fn cover_art_size_is_a_sensible_number_of_pixels() {
         let cli = Cli::try_parse_from(["gatefold"]).unwrap();
         assert_eq!(cli.cover_art_size, 1500);
-        assert!(!cli.upgrade_cover_art);
-        let cli = Cli::try_parse_from([
-            "gatefold",
-            "--cover-art-size",
-            "2000",
-            "--upgrade-cover-art",
-        ])
-        .unwrap();
+        assert!(!cli.upgrade_cover);
+        let cli = Cli::try_parse_from(["gatefold", "--cover-art-size", "2000", "--upgrade-cover"])
+            .unwrap();
         assert_eq!(cli.cover_art_size, 2000);
-        assert!(cli.upgrade_cover_art);
+        assert!(cli.upgrade_cover);
         assert!(Cli::try_parse_from(["gatefold", "--cover-art-size", "50"]).is_err());
         assert!(Cli::try_parse_from(["gatefold", "--cover-art-size", "9000"]).is_err());
         assert!(Cli::try_parse_from(["gatefold", "--cover-art-size", "big"]).is_err());

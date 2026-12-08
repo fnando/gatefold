@@ -656,6 +656,30 @@ fn rescan_in_jellyfin(dir: &Path, server: (&str, &str), state_dir: Option<&PathB
     }
 }
 
+/// Tell Jellyfin the album folder `dir` changed (a cover was restored), so it
+/// rescans the album and shows the cover. Failures are reported, not fatal.
+fn notify_album_in_jellyfin(dir: &Path, (url, api_key): (&str, &str)) {
+    let names = (|| {
+        let album = dir.file_name()?.to_str()?;
+        let artist = dir.parent()?.file_name()?.to_str()?;
+        Some((artist.to_string(), album.to_string()))
+    })();
+    let Some((artist, album)) = names else {
+        println!(
+            "  ✗ Jellyfin: {} isn't an album folder under an artist folder",
+            dir.display()
+        );
+        return;
+    };
+    let told = jellyfin::Session::connect(url, api_key, cli::default_user_agent())
+        .with_context(|| format!("connecting to Jellyfin at {url}"))
+        .and_then(|session| session.report_album_changed(&artist, &album));
+    match told {
+        Ok(paths) => println!("  Jellyfin told to rescan {}", paths.join(", ")),
+        Err(err) => println!("  ✗ {}: Jellyfin: {err:#}", folder_label(dir)),
+    }
+}
+
 /// `gatefold jellyfin push` / `pull` / `refresh`.
 fn jellyfin_command(command: &cli::JellyfinCommand) -> Result<()> {
     let (action, target) = match command {
@@ -847,11 +871,15 @@ fn run_command(command: &cli::Command) -> Result<()> {
                 (None, Some(file)) => restore::Target::File(file),
                 (None, None) => unreachable!("clap requires --dir or --file"),
             };
-            if let Some(dir) = restore::run(&target, *keep)?
-                && !skip_jellyfin
-                && let Some(server) = jellyfin.server()
-            {
-                rescan_in_jellyfin(&dir, server, state_dir.as_ref());
+            let done = restore::run(&target, *keep)?;
+            if let Some(server) = jellyfin.server().filter(|_| !skip_jellyfin) {
+                match done {
+                    restore::Done::Artist(dir) => {
+                        rescan_in_jellyfin(&dir, server, state_dir.as_ref());
+                    }
+                    restore::Done::Album(dir) => notify_album_in_jellyfin(&dir, server),
+                    restore::Done::Nothing => {}
+                }
             }
             Ok(())
         }
@@ -1573,7 +1601,7 @@ fn process_track(
             track,
             &meta,
             cover_misses,
-            &backup,
+            revisions,
         ) {
             Ok(outcome) => {
                 summary.record_cover(&outcome);
@@ -1596,7 +1624,7 @@ fn process_track(
             state,
             services,
             progress,
-            (track, &meta, &backup),
+            (track, &meta, revisions),
             summary,
             cover_misses,
         );
@@ -1789,7 +1817,7 @@ struct CoverMemo {
     /// Releases whose cached art was skipped and has been looked up again this
     /// run, for a different image.
     rechecked: HashSet<String>,
-    /// The size of each album folder's `cover.*`, for `--upgrade-cover-art`.
+    /// The size of each album folder's `cover.*`, for `--upgrade-cover`.
     sidecar_px: HashMap<PathBuf, Option<u32>>,
     /// Album folders whose animated cover was dealt with this run.
     video_dirs: HashSet<PathBuf>,
@@ -1818,7 +1846,7 @@ enum CoverOutcome {
     /// The only cover available is one skipped in the album folder
     /// (`gatefold skip`).
     Rejected,
-    /// `--upgrade-cover-art`, but the art available is no larger than the cover
+    /// `--upgrade-cover`, but the art available is no larger than the cover
     /// already there. Logged once per album (`first`).
     NotLarger {
         first: bool,
@@ -1844,7 +1872,7 @@ enum CoverOutcome {
 /// With --replace-cover we (re)write even when a cover is already present —
 /// unless a keep marker covers the album: then a missing cover is still
 /// written, but an existing one is never replaced. A skipped `cover.*` is up
-/// for replacement on any run, keep marker or not. With --upgrade-cover-art,
+/// for replacement on any run, keep marker or not. With --upgrade-cover,
 /// a cover smaller than --cover-art-size is up for replacement too, but only
 /// by a larger one: that's decided once the art is in hand (see [`Self::writes`]).
 #[allow(clippy::struct_excessive_bools)] // what the run asked and what's in place, as flags
@@ -1859,7 +1887,7 @@ struct CoverNeed {
     has_folder: bool,
     embed_missing: bool,
     sidecar_missing: bool,
-    /// Sizes of the covers in place, when `--upgrade-cover-art` is on.
+    /// Sizes of the covers in place, when `--upgrade-cover` is on.
     embedded_px: Option<u32>,
     sidecar_px: Option<u32>,
 }
@@ -1891,7 +1919,7 @@ impl CoverNeed {
         let kept = folder.is_some_and(|dir| keep::cover(dir, root));
         let skipped = folder.is_some_and(skip::cover);
         let replace = (cli.replace_cover && !kept) || skipped;
-        let upgrade = cli.upgrade_cover_art && !replace;
+        let upgrade = cli.upgrade_cover && !replace;
         Self {
             target_px,
             kept,
@@ -1907,7 +1935,7 @@ impl CoverNeed {
         }
     }
 
-    /// A cover in place that `--upgrade-cover-art` would replace, given larger art.
+    /// A cover in place that `--upgrade-cover` would replace, given larger art.
     fn small(&self, px: Option<u32>) -> bool {
         px.is_some_and(|px| px < self.target_px)
     }
@@ -1977,7 +2005,7 @@ fn process_cover(
     track: &Track,
     meta: &TrackMetadata,
     cover_misses: &mut CoverMemo,
-    backup: &Backup,
+    revisions: &Revisions,
 ) -> Result<CoverOutcome> {
     let path = &track.path;
     let Some(release) = meta
@@ -2059,13 +2087,13 @@ fn process_cover(
 
     let embedded = match writes.embed {
         Some(replace) => {
-            writer::embed_cover(path, &art, replace, cli.verify, Some(backup), cli.dry_run)?
+            writer::embed_cover(path, &art, replace, cli.verify, revisions, cli.dry_run)?
         }
         None => writer::Write::Skipped,
     };
     let sidecar = match (folder, writes.sidecar) {
         (Some(dir), Some(replace)) => {
-            let write = writer::write_cover_sidecar(dir, &art, replace, Some(backup), cli.dry_run)?;
+            let write = writer::write_cover_sidecar(dir, &art, replace, revisions, cli.dry_run)?;
             if write.happened() {
                 cover_misses.sidecar_px.insert(dir.to_path_buf(), art_px);
             }
@@ -2096,7 +2124,7 @@ fn process_cover(
 ///
 /// Cached art is looked up again, once per run, when it was skipped in the album
 /// folder (in case a different one is available now) or, under
-/// --upgrade-cover-art, when it's no larger than the cover in place: it may
+/// --upgrade-cover, when it's no larger than the cover in place: it may
 /// predate a source (Apple Music) or a better image, or come from a cached miss.
 /// A recheck that finds nothing keeps the cached art.
 fn cover_art_for(
@@ -2210,7 +2238,7 @@ fn cover_video_step(
     state: &State,
     services: &Services,
     progress: &Progress,
-    (track, meta, backup): (&Track, &TrackMetadata, &Backup),
+    (track, meta, revisions): (&Track, &TrackMetadata, &Revisions),
     summary: &mut Summary,
     cover_misses: &mut CoverMemo,
 ) {
@@ -2218,7 +2246,7 @@ fn cover_video_step(
         && !cover_misses.video_dirs.contains(dir)
     {
         let album = folder_label(dir);
-        match process_cover_video(cli, root, state, services, progress, dir, meta, backup) {
+        match process_cover_video(cli, root, state, services, progress, dir, meta, revisions) {
             Ok(outcome) => {
                 // A track without a release id says nothing about the album:
                 // let the next track of the folder have a go.
@@ -2291,7 +2319,7 @@ fn process_cover_video(
     progress: &Progress,
     dir: &Path,
     meta: &TrackMetadata,
-    backup: &Backup,
+    revisions: &Revisions,
 ) -> Result<CoverVideoOutcome> {
     let Some(release) = meta
         .musicbrainz_release_id
@@ -2358,7 +2386,7 @@ fn process_cover_video(
     if skip::rejects_art(dir, &art) {
         return Ok(CoverVideoOutcome::Rejected);
     }
-    let write = writer::write_cover_video(dir, &art, replace, Some(backup), cli.dry_run)?;
+    let write = writer::write_cover_video(dir, &art, replace, revisions, cli.dry_run)?;
     Ok(if write.happened() {
         CoverVideoOutcome::Applied { write, reused }
     } else {

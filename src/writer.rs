@@ -188,6 +188,12 @@ pub fn lyrics_archive_dir(dir: &Path) -> PathBuf {
     dir.join(ARCHIVE_DIR).join("lyrics")
 }
 
+/// Where a folder's replaced covers go: its hidden `.gatefold-archive/covers/`,
+/// dated, where the web UI restores them from (an upload archives there too).
+pub fn covers_archive_dir(dir: &Path) -> PathBuf {
+    dir.join(ARCHIVE_DIR).join("covers")
+}
+
 /// Whether the `.lrc` at `lrc` holds no timed line: plain lyrics where synced
 /// ones belong (or nothing). One that can't be read as text counts as synced,
 /// so it's left alone.
@@ -325,7 +331,7 @@ pub fn embed_cover(
     art: &CachedArt,
     replace: bool,
     verify: bool,
-    backup: Option<&Backup>,
+    revisions: &Revisions,
     dry_run: bool,
 ) -> Result<Write> {
     let mut tagged =
@@ -349,10 +355,7 @@ pub fn embed_cover(
         None => None,
         Some(_) if !replace => return Ok(Write::Skipped),
         Some(old) if art.is(&digest_bytes(old.data())) => return Ok(Write::Skipped),
-        Some(old) => Some((
-            format!("cover.{}", extension_for(old.mime_type())),
-            old.data().to_vec(),
-        )),
+        Some(old) => Some((extension_for(old.mime_type()), old.data().to_vec())),
     };
     let replaced = previous.is_some();
     if dry_run {
@@ -369,8 +372,10 @@ pub fn embed_cover(
     tag.push_picture(picture);
     save_tag(tag, path, verify)?;
 
-    if let (Some((name, bytes)), Some(backup)) = (&previous, backup) {
-        backup.snapshot(name, bytes)?;
+    // The previous cover goes to the album's archive, once: the tracks of an
+    // album share it, and `cover.jpg` is usually the same image.
+    if let (Some((ext, bytes)), Some(dir)) = (&previous, path.parent()) {
+        revisions.archive_bytes(&covers_archive_dir(dir), "cover", ext, bytes)?;
     }
     Ok(if replaced {
         Write::Replaced
@@ -468,14 +473,15 @@ pub fn existing_cover_sidecar(dir: &Path) -> Option<PathBuf> {
 
 /// Write `cover.<ext>` into the track's folder. An existing `cover.*` is kept
 /// unless `replace` is set and the bytes differ, in which case the previous file
-/// is snapshotted to the backup (as `cover-sidecar.<ext>`) and swapped out. A
+/// is archived, dated, in the folder's `.gatefold-archive/covers/` (unless an
+/// identical file is there already) and swapped out. A
 /// folder whose cover is some other file (`folder.jpg`) is left alone. On a
 /// `dry_run`, returns what would happen, with nothing written.
 pub fn write_cover_sidecar(
     dir: &Path,
     art: &CachedArt,
     replace: bool,
-    backup: Option<&Backup>,
+    revisions: &Revisions,
     dry_run: bool,
 ) -> Result<Write> {
     let previous = match existing_cover_sidecar(dir) {
@@ -495,11 +501,7 @@ pub fn write_cover_sidecar(
     }
 
     if let Some((path, bytes)) = &previous {
-        if let Some(backup) = backup {
-            let old_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
-            backup.snapshot(&format!("cover-sidecar.{old_ext}"), bytes)?;
-        }
-        fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        revisions.archive(&covers_archive_dir(dir), path, &digest_bytes(bytes))?;
     }
 
     let path = dir.join(format!("cover.{}", art.ext));
@@ -515,13 +517,14 @@ pub fn write_cover_sidecar(
 
 /// Write the animated cover `art` to album folder `dir` as [`COVER_VIDEO`].
 /// An existing one is left alone unless `replace`, and never rewritten with
-/// the same contents; a replaced one is snapshotted into `backup`. Returns what
+/// the same contents; a replaced one is archived, dated, in the folder's
+/// `.gatefold-archive/covers/`. Returns what
 /// happened (on a `dry_run`, what would, with nothing written).
 pub fn write_cover_video(
     dir: &Path,
     art: &CachedArt,
     replace: bool,
-    backup: Option<&Backup>,
+    revisions: &Revisions,
     dry_run: bool,
 ) -> Result<Write> {
     let path = existing_cover_video(dir).unwrap_or_else(|| dir.join(COVER_VIDEO));
@@ -540,8 +543,8 @@ pub fn write_cover_video(
     if dry_run {
         return Ok(Write::of(previous.is_some()));
     }
-    if let (Some(bytes), Some(backup)) = (&previous, backup) {
-        backup.snapshot("cover-video.mp4", bytes)?;
+    if let Some(bytes) = &previous {
+        revisions.archive(&covers_archive_dir(dir), &path, &digest_bytes(bytes))?;
     }
     let work = temp_sibling(&path);
     fs::write(&work, &art.data).with_context(|| format!("writing {}", work.display()))?;
@@ -733,35 +736,132 @@ mod tests {
     }
 
     #[test]
+    fn replaced_covers_are_archived_in_the_album_folder_once() {
+        let dir = artist("cover-archive");
+        let revisions = Revisions::new();
+        let date = revisions.date();
+        let old = CachedArt::new(
+            "jpg",
+            &fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/sample.jpg"
+            ))
+            .unwrap(),
+        );
+        let new = CachedArt::new("jpg", b"a newer cover");
+        let track = dir.join("01. Song.flac");
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/joint-credit.flac"
+            ),
+            &track,
+        )
+        .unwrap();
+        let archive = covers_archive_dir(&dir);
+        let archived = || -> Vec<String> {
+            let Ok(entries) = fs::read_dir(&archive) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.ends_with(".sha256"))
+                .collect();
+            names.sort();
+            names
+        };
+
+        // First writes archive nothing.
+        assert_eq!(
+            embed_cover(&track, &old, false, false, &revisions, false).unwrap(),
+            Write::Created
+        );
+        assert_eq!(
+            write_cover_sidecar(&dir, &old, false, &revisions, false).unwrap(),
+            Write::Created
+        );
+        assert_eq!(archived(), Vec::<String>::new());
+
+        // A dry run would replace, and archives nothing either.
+        let before = snapshot(&dir);
+        assert_eq!(
+            embed_cover(&track, &new, true, false, &revisions, true).unwrap(),
+            Write::Replaced
+        );
+        assert_eq!(snapshot(&dir), before);
+
+        // Replacing both puts the old cover in the album's archive once: the
+        // sidecar holds the same image the track embedded.
+        assert_eq!(
+            embed_cover(&track, &new, true, false, &revisions, false).unwrap(),
+            Write::Replaced
+        );
+        assert_eq!(archived(), [format!("cover-{date}.jpg")]);
+        assert_eq!(
+            write_cover_sidecar(&dir, &new, true, &revisions, false).unwrap(),
+            Write::Replaced
+        );
+        assert_eq!(
+            archived(),
+            [format!("cover-{date}.jpg")],
+            "the same image, once"
+        );
+        assert_eq!(
+            fs::read(archive.join(format!("cover-{date}.jpg"))).unwrap(),
+            old.data
+        );
+        assert_eq!(fs::read(dir.join("cover.jpg")).unwrap(), new.data);
+        assert!(
+            crate::album_archive::list(&dir)
+                .iter()
+                .any(|e| e.kind == crate::album_archive::Kind::Cover),
+            "the web UI lists it for restoring"
+        );
+
+        // Replacing again with a different image adds a second version.
+        let third = CachedArt::new("jpg", b"a third cover");
+        assert_eq!(
+            write_cover_sidecar(&dir, &third, true, &revisions, false).unwrap(),
+            Write::Replaced
+        );
+        assert_eq!(
+            archived(),
+            [format!("cover-{date}-2.jpg"), format!("cover-{date}.jpg")]
+        );
+    }
+
+    #[test]
     fn cover_video_is_written_once_and_replaced_only_when_asked() {
         let dir = artist("cover-video");
+        let revisions = Revisions::new();
         let old = CachedArt::new("mp4", b"old motion");
         let new = CachedArt::new("mp4", b"new motion");
         let path = dir.join(COVER_VIDEO);
 
         // A dry run reports the write without making it.
         assert_eq!(
-            write_cover_video(&dir, &old, false, None, true).unwrap(),
+            write_cover_video(&dir, &old, false, &revisions, true).unwrap(),
             Write::Created
         );
         assert!(!path.exists());
 
         assert_eq!(
-            write_cover_video(&dir, &old, false, None, false).unwrap(),
+            write_cover_video(&dir, &old, false, &revisions, false).unwrap(),
             Write::Created
         );
         assert_eq!(fs::read(&path).unwrap(), b"old motion");
         // Present: left alone unless replacing, and never rewritten as is.
         assert_eq!(
-            write_cover_video(&dir, &new, false, None, false).unwrap(),
+            write_cover_video(&dir, &new, false, &revisions, false).unwrap(),
             Write::Skipped
         );
         assert_eq!(
-            write_cover_video(&dir, &old, true, None, false).unwrap(),
+            write_cover_video(&dir, &old, true, &revisions, false).unwrap(),
             Write::Skipped
         );
         assert_eq!(
-            write_cover_video(&dir, &new, true, None, false).unwrap(),
+            write_cover_video(&dir, &new, true, &revisions, false).unwrap(),
             Write::Replaced
         );
         assert_eq!(fs::read(&path).unwrap(), b"new motion");
@@ -956,7 +1056,7 @@ mod tests {
             Write::Created
         );
         assert_eq!(
-            write_cover_sidecar(&dir, &old, false, None, true).unwrap(),
+            write_cover_sidecar(&dir, &old, false, &revisions, true).unwrap(),
             Write::Created
         );
         assert_eq!(
@@ -967,7 +1067,7 @@ mod tests {
 
         // Existing files: kept without replace, replaced (and archived) with it,
         // skipped when the same.
-        write_cover_sidecar(&dir, &old, false, None, false).unwrap();
+        write_cover_sidecar(&dir, &old, false, &revisions, false).unwrap();
         write_artist_image(&dir, ArtistImage::Avatar, &old, false, &revisions, false).unwrap();
         fs::write(track.with_extension("lrc"), b"plain").unwrap();
         assert_eq!(
@@ -982,15 +1082,15 @@ mod tests {
             Write::Skipped
         );
         assert_eq!(
-            write_cover_sidecar(&dir, &new, false, None, true).unwrap(),
+            write_cover_sidecar(&dir, &new, false, &revisions, true).unwrap(),
             Write::Skipped
         );
         assert_eq!(
-            write_cover_sidecar(&dir, &new, true, None, true).unwrap(),
+            write_cover_sidecar(&dir, &new, true, &revisions, true).unwrap(),
             Write::Replaced
         );
         assert_eq!(
-            write_cover_sidecar(&dir, &old, true, None, true).unwrap(),
+            write_cover_sidecar(&dir, &old, true, &revisions, true).unwrap(),
             Write::Skipped
         );
         assert_eq!(
@@ -1017,7 +1117,7 @@ mod tests {
 
         // The real calls agree with what the dry run said.
         assert_eq!(
-            write_cover_sidecar(&dir, &new, true, None, false).unwrap(),
+            write_cover_sidecar(&dir, &new, true, &revisions, false).unwrap(),
             Write::Replaced
         );
         assert_eq!(

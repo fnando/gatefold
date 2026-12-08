@@ -5,7 +5,9 @@
 //! (and, for a cover, skipping) what it replaces, as `gatefold restore` does
 //! for artist files.
 
+use crate::lossless::{self, Format};
 use crate::revision::{self, Revisions};
+use crate::state::CachedArt;
 use crate::writer::{self, ARCHIVE_DIR};
 use crate::{scanner, skip};
 use anyhow::{Context, Result, bail};
@@ -25,6 +27,15 @@ pub enum Kind {
 pub struct Entry {
     pub kind: Kind,
     pub path: PathBuf,
+}
+
+/// What [`restore`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// The restored file, now current.
+    pub current: PathBuf,
+    /// The file it replaced (skipped, for a cover) and where it was archived.
+    pub replaced: Option<(PathBuf, PathBuf)>,
 }
 
 /// The archive sections of an album folder, in the order they're listed.
@@ -91,9 +102,9 @@ pub fn entry(dir: &Path, path: &Path) -> Option<Entry> {
 }
 
 /// Bring `entry` back into album folder `dir`. What it replaces is archived
-/// (a cover is skipped first, so runs don't write it back). Returns the
-/// restored file.
-pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<PathBuf> {
+/// (a cover is skipped first, so runs don't write it back). A restored cover
+/// is only the file: see [`embed_cover_in_tracks`] for the tracks.
+pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<Restored> {
     let ext = entry
         .path
         .extension()
@@ -127,16 +138,18 @@ pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<PathB
             (current, target)
         }
     };
+    let mut replaced = None;
     if let Some(current) = &current {
         let section = match entry.kind {
             Kind::Lyrics(_) => writer::lyrics_archive_dir(dir),
             Kind::Cover | Kind::CoverVideo => {
                 skip::mark(current)?;
-                dir.join(ARCHIVE_DIR).join("covers")
+                writer::covers_archive_dir(dir)
             }
         };
         let digest = revision::file_digest(current)?;
-        revisions.archive(&section, current, &digest)?;
+        let archived = revisions.archive(&section, current, &digest)?;
+        replaced = Some((current.clone(), archived.path().to_path_buf()));
     }
     if target.exists() {
         bail!("{} is in the way", target.display());
@@ -147,7 +160,42 @@ pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<PathB
     if !matches!(entry.kind, Kind::Lyrics(_)) {
         skip::unmark(&target)?;
     }
-    Ok(target)
+    Ok(Restored {
+        current: target,
+        replaced,
+    })
+}
+
+/// The album folder an archived `path` belongs to:
+/// `<album>/.gatefold-archive/<covers|case|lyrics>/<file>`.
+pub fn album_dir_of(path: &Path) -> Option<&Path> {
+    let section = path.parent()?;
+    let archive = section.parent()?;
+    (archive.file_name()? == ARCHIVE_DIR && SECTIONS.contains(&section.file_name()?.to_str()?))
+        .then(|| archive.parent())?
+}
+
+/// The file at `path` read as cover art to embed: a JPEG or PNG.
+pub fn art_of(path: &Path) -> Result<CachedArt> {
+    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let (ext, mime) = match lossless::format(&data) {
+        Some(Format::Jpeg) => ("jpg", "image/jpeg"),
+        Some(Format::Png) => ("png", "image/png"),
+        None => bail!("{} is not a JPEG or PNG image", path.display()),
+    };
+    Ok(CachedArt::uploaded(ext, mime, data))
+}
+
+/// Embed `art` as the front cover of every track in album folder `dir` (the
+/// previous covers archived in the folder, as on any replace). Returns how
+/// many tracks there were.
+pub fn embed_cover_in_tracks(dir: &Path, art: &CachedArt) -> Result<usize> {
+    let revisions = Revisions::new();
+    let tracks = tracks(dir);
+    for track in &tracks {
+        writer::embed_cover(track, art, true, false, &revisions, false)?;
+    }
+    Ok(tracks.len())
 }
 
 /// The `.sha256` sidecar the archive keeps next to an archived file.
@@ -228,7 +276,7 @@ mod tests {
         let entries = list(&dir);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].kind, Kind::Lyrics("01. Song".into()));
-        let restored = restore(&dir, &entries[0], &revisions).unwrap();
+        let restored = restore(&dir, &entries[0], &revisions).unwrap().current;
         assert_eq!(restored, dir.join("01. Song.lrc"));
         assert_eq!(fs::read(&restored).unwrap(), b"plain words");
         // The synced one took its place in the archive.
@@ -248,7 +296,13 @@ mod tests {
         let entries = list(&dir);
         assert_eq!(entries[0].kind, Kind::Cover);
         let restored = restore(&dir, &entries[0], &Revisions::new()).unwrap();
-        assert_eq!(restored, dir.join("cover.png"));
+        assert_eq!(restored.current, dir.join("cover.png"));
+        let (previous, archived) = restored.replaced.unwrap();
+        assert_eq!(previous, dir.join("cover.jpg"));
+        assert!(
+            archived.starts_with(writer::covers_archive_dir(&dir)),
+            "{archived:?}"
+        );
         assert!(!dir.join("cover.jpg").exists());
         assert!(
             skip::rejects(&dir, b"\xff\xd8\xffnew"),

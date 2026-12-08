@@ -202,9 +202,19 @@ impl Client {
     /// Tell Jellyfin these folders (its own paths) were just created, so it
     /// scans them in. Jellyfin ignores paths it can't find.
     fn report_created(&self, paths: &[String]) -> Result<()> {
+        self.report(paths, "Created")
+    }
+
+    /// Tell Jellyfin something changed under these folders (its own paths), so
+    /// it looks at them again. Jellyfin ignores paths it can't find.
+    fn report_modified(&self, paths: &[String]) -> Result<()> {
+        self.report(paths, "Modified")
+    }
+
+    fn report(&self, paths: &[String], update_type: &str) -> Result<()> {
         let updates: Vec<Value> = paths
             .iter()
-            .map(|path| serde_json::json!({ "Path": path, "UpdateType": "Created" }))
+            .map(|path| serde_json::json!({ "Path": path, "UpdateType": update_type }))
             .collect();
         let body = serde_json::json!({ "Updates": updates }).to_string();
         let path = "/Library/Media/Updated";
@@ -940,6 +950,15 @@ impl Session {
         })
     }
 
+    /// Tell Jellyfin the album `album` of artist `artist` (folder names) changed,
+    /// so it rescans the album and shows a restored or replaced cover. Returns
+    /// the server paths reported, one per library location.
+    pub fn report_album_changed(&self, artist: &str, album: &str) -> Result<Vec<String>> {
+        let paths = server_paths(&self.locations, &format!("{artist}/{album}"));
+        self.client.report_modified(&paths)?;
+        Ok(paths)
+    }
+
     /// Pull one artist folder's images; `None` when Jellyfin has no artist for it.
     pub fn pull_folder(
         &self,
@@ -1067,6 +1086,14 @@ mod tests {
                 "/media/music/Bad Cop:Bad Cop",
                 "/media/music/Bad Cop\u{F022}Bad Cop"
             ]
+        );
+        assert_eq!(
+            server_paths(&locations, "Kemuri/1997 - Little Playmate"),
+            [
+                "/media/music/Kemuri/1997 - Little Playmate",
+                "/more/Kemuri/1997 - Little Playmate"
+            ],
+            "an album is named under its artist"
         );
     }
 
