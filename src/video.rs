@@ -85,6 +85,69 @@ pub fn variants(master: &str, master_url: &str) -> Vec<Variant> {
     found
 }
 
+/// The one file a variant (media) playlist reads in byte ranges, when that is
+/// all it is: its map and every segment the same URI, the ranges back to back
+/// from the start. Apple serves motion art this way, and ffmpeg's HLS reader
+/// stops after the first range of it (ffmpeg 9: a 15s loop came out 3.7s),
+/// while the file itself reads whole. `None` for anything else, which is left
+/// to ffmpeg as a playlist. Relative URIs resolve against `media_url`.
+pub fn single_file(media: &str, media_url: &str) -> Option<String> {
+    let mut uri: Option<String> = None;
+    let mut next = 0u64;
+    let mut segments = 0;
+    let mut same_file =
+        |candidate: &str| uri.get_or_insert_with(|| candidate.to_string()) == candidate;
+    let mut range = |spec: &str| -> bool {
+        let (len, offset) = match spec.split_once('@') {
+            Some((len, offset)) => (len.parse::<u64>(), offset.parse::<u64>().ok()),
+            None => (spec.parse::<u64>(), None),
+        };
+        let Ok(len) = len else {
+            return false;
+        };
+        if offset.is_some_and(|offset| offset != next) {
+            return false;
+        }
+        next += len;
+        true
+    };
+    let mut ranged = false;
+    for line in media.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = attributes(attrs);
+            let get = |key: &str| {
+                attrs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            let (Some(map), Some(spec)) = (get("URI"), get("BYTERANGE")) else {
+                return None;
+            };
+            if !same_file(map) || !range(spec) {
+                return None;
+            }
+        } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            if ranged || !range(spec.trim()) {
+                return None;
+            }
+            ranged = true;
+        } else if !line.starts_with('#') {
+            if !ranged || !same_file(line) {
+                return None;
+            }
+            ranged = false;
+            segments += 1;
+        }
+    }
+    let uri = uri.filter(|_| segments > 0 && !ranged)?;
+    if uri.contains("://") {
+        return Some(uri);
+    }
+    let base = media_url.rsplit_once('/').map_or("", |(dir, _)| dir);
+    Some(format!("{base}/{uri}"))
+}
+
 /// Split `KEY=VALUE,KEY="quoted,value"` attribute lists.
 fn attributes(list: &str) -> Vec<(&str, String)> {
     let mut out = Vec::new();
@@ -283,6 +346,47 @@ fn ffmpeg(input: &OsStr, user_agent: Option<&str>, codec: &[&str], out: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Apple's 1080p rendition of Green Day's Warning animated cover.
+    const BYTE_RANGED: &str = r#"#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXT-X-VERSION:7
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MAP:URI="P636421426_video_1080x1080-.mp4",BYTERANGE="899@0"
+#EXTINF:3.72000,
+#EXT-X-BYTERANGE:3410723@899
+P636421426_video_1080x1080-.mp4
+#EXTINF:3.76000,
+#EXT-X-BYTERANGE:3904338@3411622
+P636421426_video_1080x1080-.mp4
+#EXTINF:3.76000,
+#EXT-X-BYTERANGE:2908691
+P636421426_video_1080x1080-.mp4
+#EXT-X-ENDLIST
+"#;
+
+    #[test]
+    fn reads_a_byte_ranged_playlist_as_its_one_file() {
+        let url = "https://cdn.example/v4/P636421426_video_1080x1080.m3u8";
+        assert_eq!(
+            single_file(BYTE_RANGED, url).as_deref(),
+            Some("https://cdn.example/v4/P636421426_video_1080x1080-.mp4")
+        );
+        // A gap, another file, or no ranges at all: left to ffmpeg.
+        let gap = BYTE_RANGED.replace("3904338@3411622", "3904338@3411700");
+        assert_eq!(single_file(&gap, url), None);
+        let other = BYTE_RANGED.replacen(
+            "P636421426_video_1080x1080-.mp4\n#EXT-X-ENDLIST",
+            "other.mp4\n#EXT-X-ENDLIST",
+            1,
+        );
+        assert_eq!(single_file(&other, url), None);
+        let segments = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(single_file(segments, url), None);
+        assert_eq!(single_file("#EXTM3U\n", url), None);
+    }
 
     const MASTER: &str = r#"#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=12646304,VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=1920x1080

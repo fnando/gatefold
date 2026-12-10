@@ -3229,6 +3229,13 @@ fn motion_video(
         let Some(variant) = video::pick(&variants) else {
             return Ok(None);
         };
+        let single = resolver
+            .fetch_text(&variant.url, progress)?
+            .and_then(|media| video::single_file(&media, &variant.url));
+        let variant = &video::Variant {
+            url: single.unwrap_or_else(|| variant.url.clone()),
+            ..variant.clone()
+        };
         let work = std::env::temp_dir().join(format!("gatefold-{key}.mp4"));
         let result = video::remux(variant, resolver.user_agent(), &work)
             .and_then(|()| std::fs::read(&work).context("reading remuxed video"));
