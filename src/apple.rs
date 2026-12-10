@@ -190,8 +190,10 @@ enum Fetched {
 }
 
 /// The album collection in a Lookup response (with artwork) the tags describe
-/// best: the same title (see [`fold`]) first, then the same track count, then
-/// the same year; the first among equals, and the first without a hint.
+/// best: the same track count first (what is in the folder: an anniversary
+/// deluxe's dozens of tracks, or the original's), then the same title (see
+/// [`fold`]), then the same year; the first among equals, and the first
+/// without a hint.
 pub fn album_from(response: &Value, hint: Option<&NameHint>) -> Option<Album> {
     let mut best: Option<((bool, bool, bool), Album)> = None;
     for result in collections(response) {
@@ -201,9 +203,9 @@ pub fn album_from(response: &Value, hint: Option<&NameHint>) -> Option<Album> {
         let score = hint.map_or((true, true, true), |hint| {
             let tracks = result.get("trackCount").and_then(Value::as_u64);
             (
-                same_title(&album.name, &hint.title),
                 hint.track_count
                     .is_some_and(|wanted| Some(u64::from(wanted)) == tracks),
+                same_title(&album.name, &hint.title),
                 hint.year.is_some()
                     && same_year(
                         result.get("releaseDate").and_then(Value::as_str),
@@ -428,13 +430,14 @@ pub fn rendition(base: &str, spec: &str) -> String {
 
 /// 2: barcode lookups and sibling release links pick the edition the tags
 /// describe (title, track count, original year), not Apple's or
-/// `MusicBrainz`'s first; v1 results from a release's own Apple Music link,
-/// the one lookup with a single answer, are still good.
-pub const RELEASE_ART_VERSION: u32 = 2;
+/// `MusicBrainz`'s first. 3: a release on several discs is matched by its
+/// track count from `MusicBrainz`. Older results from a release's own Apple
+/// Music link, the one lookup with a single answer, are still good.
+pub const RELEASE_ART_VERSION: u32 = 3;
 
 /// Whether cached release art can be reused as it is.
 fn current_art(art: &ReleaseArt) -> bool {
-    art.version == RELEASE_ART_VERSION || (art.version == 1 && art.via == "musicbrainz link")
+    art.version == RELEASE_ART_VERSION || art.via == "musicbrainz link"
 }
 
 const SIBLING_LINK: &str = "sibling release link";
@@ -482,6 +485,23 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
         return Ok(Some(art));
     }
 
+    let json = release_json(state, mb, waiter, release, recheck)?;
+    // The tags give a track count for one disc only: on several, the
+    // release's own (all discs) is the one to match.
+    let filled;
+    let hint = match (
+        hint,
+        json.as_ref().and_then(musicbrainz::release_track_count),
+    ) {
+        (Some(hint), Some(total)) if hint.track_count.is_none() => {
+            filled = NameHint {
+                track_count: Some(total),
+                ..hint.clone()
+            };
+            Some(&filled)
+        }
+        (hint, _) => hint,
+    };
     let tagged = tagged_barcode.and_then(normalize_barcode);
     let mut found: Option<(Album, &str)> = None;
     if let Some(barcode) = &tagged {
@@ -489,17 +509,10 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
             .album_by_barcode(barcode, hint, waiter)?
             .map(|a| (a, "barcode"));
     }
-    if found.is_none() {
-        found = via_release(
-            state,
-            mb,
-            lookup,
-            waiter,
-            release,
-            tagged.is_some(),
-            hint,
-            recheck,
-        )?;
+    if found.is_none()
+        && let Some(json) = &json
+    {
+        found = via_release(lookup, waiter, json, tagged.is_some(), hint)?;
     }
     let mut other_year: Option<(Album, &str)> = None;
     if found.is_none()
@@ -540,40 +553,46 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
     }
 }
 
-/// Look the album up through the `MusicBrainz` release itself: its barcode (unless
-/// the tags already supplied one that failed), then its Apple Music link.
-#[allow(clippy::too_many_arguments)]
-fn via_release<W: RateLimitWaiter>(
+/// The `MusicBrainz` release, cached; fetched again when the cached one came
+/// without its media (from before they were asked for).
+fn release_json<W: RateLimitWaiter>(
     state: &State,
     mb: &musicbrainz::Client,
-    lookup: &Lookup,
     waiter: &W,
     release: &str,
-    barcode_tried: bool,
-    hint: Option<&NameHint>,
     recheck: bool,
-) -> Result<Option<(Album, &'static str)>> {
+) -> Result<Option<Value>> {
     let cached = if recheck {
         None
     } else {
-        state.load_musicbrainz_release(release)?
+        state
+            .load_musicbrainz_release(release)?
+            .filter(|json| json.get("media").is_some())
     };
-    let Some(json) = cached_or_fetched(
+    cached_or_fetched(
         cached,
         || mb.release(release, waiter),
         |v| state.save_musicbrainz_release(release, v),
-    )?
-    else {
-        return Ok(None);
-    };
+    )
+}
+
+/// Look the album up through the `MusicBrainz` release itself: its barcode (unless
+/// the tags already supplied one that failed), then its Apple Music link.
+fn via_release<W: RateLimitWaiter>(
+    lookup: &Lookup,
+    waiter: &W,
+    json: &Value,
+    barcode_tried: bool,
+    hint: Option<&NameHint>,
+) -> Result<Option<(Album, &'static str)>> {
     if !barcode_tried
         && let Some(barcode) =
-            musicbrainz::release_barcode(&json).and_then(|b| normalize_barcode(&b))
+            musicbrainz::release_barcode(json).and_then(|b| normalize_barcode(&b))
         && let Some(album) = lookup.album_by_barcode(&barcode, hint, waiter)?
     {
         return Ok(Some((album, "musicbrainz barcode")));
     }
-    if let Some(id) = musicbrainz::apple_album_link(&json)
+    if let Some(id) = musicbrainz::apple_album_link(json)
         && let Some(album) = lookup.album_by_id(&id, waiter)?
     {
         return Ok(Some((album, "musicbrainz link")));
@@ -925,6 +944,23 @@ mod tests {
         h.year = Some("2004".into());
         assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1161539183");
         assert_eq!(album_from(&response, None).unwrap().id, "366916135");
+        // The 20th anniversary deluxe, tagged "American Idiot" on 4 discs: its
+        // 57 tracks (from MusicBrainz) find it, though the title doesn't.
+        let mut response = response;
+        response["results"]
+            .as_array_mut()
+            .unwrap()
+            .push(search_result(
+                1_761_687_864,
+                "Green Day",
+                "American Idiot (20th Anniversary Deluxe Edition)",
+                57,
+                "2004-09-21",
+            ));
+        h.track_count = Some(57);
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1761687864");
+        h.track_count = None;
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1161539183");
 
         let response = json!({ "results": [
             search_result(1_649_630_743, "Green Day", "Nimrod (25th Anniversary Edition)", 52, "1997-10-14"),

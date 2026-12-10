@@ -94,9 +94,14 @@ impl Client {
         self.get_json(&format!("artist/{mbid}"), &[("inc", "url-rels")], waiter)
     }
 
-    /// Fetch a release (barcode included) with its URL relations.
+    /// Fetch a release (barcode included) with its URL relations and media
+    /// (each disc's track count).
     pub fn release<W: RateLimitWaiter>(&self, mbid: &str, waiter: &W) -> Result<Option<Value>> {
-        self.get_json(&format!("release/{mbid}"), &[("inc", "url-rels")], waiter)
+        self.get_json(
+            &format!("release/{mbid}"),
+            &[("inc", "url-rels media")],
+            waiter,
+        )
     }
 
     /// Browse every release in a release group, each with its URL relations, in
@@ -260,6 +265,17 @@ pub fn release_barcode(release: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|b| !b.is_empty())
         .map(str::to_string)
+}
+
+/// Tracks on a release, every disc together; `None` for a release fetched
+/// without its media (see [`Client::release`]) or with none.
+pub fn release_track_count(release: &Value) -> Option<u32> {
+    let media = release.get("media")?.as_array()?;
+    let total: u64 = media
+        .iter()
+        .filter_map(|m| m.get("track-count").and_then(Value::as_u64))
+        .sum();
+    u32::try_from(total).ok().filter(|&n| n > 0)
 }
 
 /// An artist's country (ISO 3166-1): the `country` field, else the first code
@@ -511,6 +527,11 @@ mod tests {
         assert_eq!(release_barcode(&release).as_deref(), Some("634904078164"));
         assert_eq!(apple_album_link(&release).as_deref(), Some("1097861387"));
         assert_eq!(release_barcode(&json!({ "barcode": "" })), None);
+        assert_eq!(release_track_count(&release), None, "fetched without media");
+        let media = json!({ "media": [ { "track-count": 14 }, { "track-count": 14 },
+                                       { "track-count": 16 }, { "track-count": 13 } ] });
+        assert_eq!(release_track_count(&media), Some(57));
+        assert_eq!(release_track_count(&json!({ "media": [] })), None);
         let mut dated = release.clone();
         dated["date"] = json!("1997-05-21");
         let browse = json!({ "releases": [ { "relations": [] }, release, dated ] });
