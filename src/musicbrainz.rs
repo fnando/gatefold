@@ -292,13 +292,24 @@ pub fn apple_album_link(release: &Value) -> Option<String> {
         .find_map(apple_album_id)
 }
 
-/// The first Apple Music album id among the releases of a browse response.
-pub fn apple_album_in_group(browse: &Value) -> Option<String> {
+/// The Apple Music album ids among the releases of a browse response, in order,
+/// each with its release's date (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) when known.
+pub fn apple_albums_in_group(browse: &Value) -> Vec<(String, Option<String>)> {
     browse
-        .get("releases")?
-        .as_array()?
-        .iter()
-        .find_map(apple_album_link)
+        .get("releases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|release| {
+            let date = release
+                .get("date")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
+            Some((apple_album_link(release)?, date))
+        })
+        .collect()
 }
 
 /// `https://open.spotify.com/artist/4Z8W4fKeB5YxbusRsdQVPb?si=…` → the id.
@@ -482,8 +493,16 @@ mod tests {
         assert_eq!(release_barcode(&release).as_deref(), Some("634904078164"));
         assert_eq!(apple_album_link(&release).as_deref(), Some("1097861387"));
         assert_eq!(release_barcode(&json!({ "barcode": "" })), None);
-        let browse = json!({ "releases": [ { "relations": [] }, release ] });
-        assert_eq!(apple_album_in_group(&browse).as_deref(), Some("1097861387"));
-        assert_eq!(apple_album_in_group(&json!({ "releases": [] })), None);
+        let mut dated = release.clone();
+        dated["date"] = json!("1997-05-21");
+        let browse = json!({ "releases": [ { "relations": [] }, release, dated ] });
+        assert_eq!(
+            apple_albums_in_group(&browse),
+            [
+                ("1097861387".to_string(), None),
+                ("1097861387".to_string(), Some("1997-05-21".to_string()))
+            ]
+        );
+        assert_eq!(apple_albums_in_group(&json!({ "releases": [] })), vec![]);
     }
 }

@@ -277,7 +277,8 @@ impl NameHint {
 /// The album in a Search response that is this one: same title and artist
 /// (compared loosely, see [`fold`]), and the same number of tracks when known.
 /// Among several, the one released in the hinted year wins; else the first.
-pub fn album_by_name(response: &Value, hint: &NameHint) -> Option<Album> {
+/// Paired with whether it is from that year (always, without a hinted year).
+pub fn album_by_name(response: &Value, hint: &NameHint) -> Option<(Album, bool)> {
     let title = fold(&hint.title);
     let artist = fold(&hint.artist);
     if title.is_empty() || artist.is_empty() {
@@ -299,16 +300,25 @@ pub fn album_by_name(response: &Value, hint: &NameHint) -> Option<Album> {
                 }
         })
         .collect();
-    let same_year = hint.year.as_deref().and_then(|year| {
-        matches.iter().copied().find(|r| {
-            r.get("releaseDate")
-                .and_then(Value::as_str)
-                .and_then(year_of)
-                .as_deref()
-                == Some(year)
-        })
-    });
-    same_year.into_iter().chain(matches).find_map(album_result)
+    let in_year = |r: &&&Value| {
+        same_year(
+            r.get("releaseDate").and_then(Value::as_str),
+            hint.year.as_deref(),
+        )
+    };
+    let preferred = matches.iter().filter(in_year).find_map(|r| album_result(r));
+    preferred.map(|album| (album, true)).or_else(|| {
+        matches
+            .iter()
+            .find_map(|r| album_result(r))
+            .map(|album| (album, false))
+    })
+}
+
+/// Whether a release date is from the wanted year; any date is, when no year
+/// is wanted.
+fn same_year(date: Option<&str>, wanted: Option<&str>) -> bool {
+    wanted.is_none_or(|wanted| date.and_then(year_of).as_deref() == Some(wanted))
 }
 
 /// A `MusicBrainz` country as an Apple storefront: lowercased ISO 3166-1, and
@@ -379,7 +389,17 @@ pub fn rendition(base: &str, spec: &str) -> String {
 
 // ---- Release artwork resolution ---------------------------------------------
 
-pub const RELEASE_ART_VERSION: u32 = 1;
+/// 2: sibling release links prefer the tagged year (v1 links from any other
+/// lookup are still good).
+pub const RELEASE_ART_VERSION: u32 = 2;
+
+/// Whether cached release art can be reused as it is.
+fn current_art(art: &ReleaseArt) -> bool {
+    art.version == RELEASE_ART_VERSION || (art.version == 1 && art.via != SIBLING_LINK)
+}
+
+const SIBLING_LINK: &str = "sibling release link";
+const NAME_SEARCH: &str = "name search";
 
 /// Where a release's Apple artwork was found — cached as `release/<mbid>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,8 +417,10 @@ pub struct ReleaseArt {
 /// Find the Apple Music artwork for a release. Tries, in order: the barcode from
 /// the file's tags; the barcode or Apple link on the `MusicBrainz` release; an
 /// Apple link on any other release in the same release group; a search by the
-/// tagged title and artist (`hint`). A hit is cached per release; `None` records
-/// a miss.
+/// tagged title and artist (`hint`). The last two are matched to the tagged
+/// release year: a sibling or search result from another year (a remaster, a
+/// reissue) is only taken when neither finds one from the same year, the
+/// sibling first. A hit is cached per release; `None` records a miss.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_release_art<W: RateLimitWaiter>(
     state: &State,
@@ -414,7 +436,7 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
 ) -> Result<Option<ReleaseArt>> {
     if !recheck
         && let Some(mut art) = state.load_release_art::<ReleaseArt>(release)?
-        && art.version == RELEASE_ART_VERSION
+        && current_art(&art)
     {
         art.artwork_url = current_rendition(&art.artwork_url, px);
         return Ok(Some(art));
@@ -438,16 +460,29 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
             recheck,
         )?;
     }
+    let year = hint.and_then(|h| h.year.as_deref());
+    let mut other_year: Option<(Album, &str)> = None;
     if found.is_none()
         && let Some(group) = group
+        && let Some((album, same)) = via_group(state, mb, lookup, waiter, group, year, recheck)?
     {
-        found = via_group(state, mb, lookup, waiter, group, recheck)?;
+        if same {
+            found = Some((album, SIBLING_LINK));
+        } else {
+            other_year = Some((album, SIBLING_LINK));
+        }
     }
     if found.is_none()
         && let Some(hint) = hint
+        && let Some((album, same)) = via_name(state, mb, lookup, waiter, hint)?
     {
-        found = via_name(state, mb, lookup, waiter, hint)?;
+        if same {
+            found = Some((album, NAME_SEARCH));
+        } else {
+            other_year.get_or_insert((album, NAME_SEARCH));
+        }
     }
+    let found = found.or(other_year);
 
     if let Some((album, via)) = found {
         let art = ReleaseArt {
@@ -505,15 +540,18 @@ fn via_release<W: RateLimitWaiter>(
 }
 
 /// Look the album up through an Apple Music link on any sibling release in the
-/// release group (one browse request covers them all).
+/// release group (one browse request covers them all), preferring a release
+/// from `year`. Paired with whether it is from that year (always, without one).
+#[allow(clippy::too_many_arguments)]
 fn via_group<W: RateLimitWaiter>(
     state: &State,
     mb: &musicbrainz::Client,
     lookup: &Lookup,
     waiter: &W,
     group: &str,
+    year: Option<&str>,
     recheck: bool,
-) -> Result<Option<(Album, &'static str)>> {
+) -> Result<Option<(Album, bool)>> {
     let cached = if recheck {
         None
     } else {
@@ -527,34 +565,64 @@ fn via_group<W: RateLimitWaiter>(
     else {
         return Ok(None);
     };
-    if let Some(id) = musicbrainz::apple_album_in_group(&browse)
-        && let Some(album) = lookup.album_by_id(&id, waiter)?
-    {
-        return Ok(Some((album, "sibling release link")));
-    }
-    Ok(None)
+    let Some((id, same)) = sibling_link(&musicbrainz::apple_albums_in_group(&browse), year) else {
+        return Ok(None);
+    };
+    Ok(lookup.album_by_id(&id, waiter)?.map(|album| (album, same)))
+}
+
+/// The sibling's Apple album to look up: the first from `year`, else the
+/// first; paired with whether it is from that year.
+fn sibling_link(links: &[(String, Option<String>)], year: Option<&str>) -> Option<(String, bool)> {
+    links
+        .iter()
+        .find(|(_, date)| same_year(date.as_deref(), year))
+        .map(|(id, _)| (id.clone(), true))
+        .or_else(|| links.first().map(|(id, _)| (id.clone(), false)))
 }
 
 /// Look the album up by what the tags call it, for releases `MusicBrainz` holds
 /// no barcode or Apple Music link for (see [`album_by_name`] for what counts).
 /// Searched in the release country's storefront, else Apple's default; when
-/// that has nothing, in the album artist's country's (from their `MusicBrainz`
-/// record, cached for the artist-images pass too), as a worldwide digital
-/// release by a Japanese band is sold in Japan, not the US.
+/// that has nothing from the tagged year, in the album artist's country's (from
+/// their `MusicBrainz` record, cached for the artist-images pass too), as a
+/// worldwide digital release by a Japanese band is sold in Japan, not the US.
+/// Paired with whether it is from the tagged year (always, without one).
 fn via_name<W: RateLimitWaiter>(
     state: &State,
     mb: &musicbrainz::Client,
     lookup: &Lookup,
     waiter: &W,
     hint: &NameHint,
-) -> Result<Option<(Album, &'static str)>> {
+) -> Result<Option<(Album, bool)>> {
     let term = hint.term();
     let tried = hint.country.as_deref().unwrap_or(DEFAULT_STOREFRONT);
-    if let Some(response) = lookup.search_albums(&term, hint.country.as_deref(), waiter)?
-        && let Some(album) = album_by_name(&response, hint)
-    {
-        return Ok(Some((album, "name search")));
+    let first = match lookup.search_albums(&term, hint.country.as_deref(), waiter)? {
+        Some(response) => album_by_name(&response, hint),
+        None => None,
+    };
+    if first.as_ref().is_some_and(|(_, same)| *same) {
+        return Ok(first);
     }
+    let home = search_home_storefront(state, mb, lookup, waiter, hint, &term, tried)?;
+    Ok(match (first, home) {
+        (_, Some(home)) if home.1 => Some(home),
+        (Some(first), _) => Some(first),
+        (None, home) => home,
+    })
+}
+
+/// [`via_name`]'s search in the album artist's country's storefront, when they
+/// have one other than the storefront already `tried`.
+fn search_home_storefront<W: RateLimitWaiter>(
+    state: &State,
+    mb: &musicbrainz::Client,
+    lookup: &Lookup,
+    waiter: &W,
+    hint: &NameHint,
+    term: &str,
+    tried: &str,
+) -> Result<Option<(Album, bool)>> {
     let Some(artist) = hint.artist_id.as_deref() else {
         return Ok(None);
     };
@@ -573,10 +641,10 @@ fn via_name<W: RateLimitWaiter>(
     else {
         return Ok(None);
     };
-    let Some(response) = lookup.search_albums_in(&term, &home, waiter)? else {
+    let Some(response) = lookup.search_albums_in(term, &home, waiter)? else {
         return Ok(None);
     };
-    Ok(album_by_name(&response, hint).map(|album| (album, "name search")))
+    Ok(album_by_name(&response, hint))
 }
 
 /// A cached JSON document, or the freshly fetched one (saved for next time).
@@ -743,7 +811,9 @@ mod tests {
             search_result(3, "Supercombo", "Remédios", 12, "2023-05-12"),
         ]});
         // Accents and case don't matter; the artist and track count do.
-        let found = album_by_name(&response, &hint("REMEDIOS", "supercombo")).unwrap();
+        let found = album_by_name(&response, &hint("REMEDIOS", "supercombo"))
+            .unwrap()
+            .0;
         assert_eq!(found.id, "3");
         assert_eq!(found.name, "Remédios");
         assert_eq!(found.artwork_base, BASE);
@@ -755,11 +825,11 @@ mod tests {
         wrong_count.track_count = Some(11);
         assert_eq!(album_by_name(&response, &wrong_count), None);
         wrong_count.track_count = None;
-        assert_eq!(album_by_name(&response, &wrong_count).unwrap().id, "3");
+        assert_eq!(album_by_name(&response, &wrong_count).unwrap().0.id, "3");
         // "- EP" / "- Single" are Apple's, not the album's.
         let mut ep = hint("Remedios", "Pizeta");
         ep.track_count = Some(4);
-        assert_eq!(album_by_name(&response, &ep).unwrap().id, "2");
+        assert_eq!(album_by_name(&response, &ep).unwrap().0.id, "2");
         assert_eq!(album_by_name(&response, &hint("", "Supercombo")), None);
     }
 
@@ -771,15 +841,50 @@ mod tests {
         ]});
         let mut h = hint("OK Computer", "Radiohead");
         h.year = Some("1997".into());
-        assert_eq!(album_by_name(&response, &h).unwrap().id, "2");
+        assert_eq!(album_by_name(&response, &h).unwrap().0.id, "2");
+        assert!(album_by_name(&response, &h).unwrap().1);
         h.year = Some("2001".into());
-        assert_eq!(
-            album_by_name(&response, &h).unwrap().id,
-            "1",
-            "no such year: first"
-        );
+        let (album, same) = album_by_name(&response, &h).unwrap();
+        assert_eq!(album.id, "1", "no such year: first");
+        assert!(!same);
         h.year = None;
-        assert_eq!(album_by_name(&response, &h).unwrap().id, "1");
+        let (album, same) = album_by_name(&response, &h).unwrap();
+        assert_eq!(album.id, "1");
+        assert!(same, "no year to miss");
+    }
+
+    #[test]
+    fn prefers_the_sibling_release_from_the_tagged_year() {
+        let links = [
+            ("2011".to_string(), Some("2011-09-26".to_string())),
+            ("none".to_string(), None),
+            ("1971".to_string(), Some("1971-11".to_string())),
+        ];
+        assert_eq!(
+            sibling_link(&links, Some("1971")),
+            Some(("1971".into(), true))
+        );
+        assert_eq!(
+            sibling_link(&links, Some("1990")),
+            Some(("2011".into(), false))
+        );
+        assert_eq!(sibling_link(&links, None), Some(("2011".into(), true)));
+        assert_eq!(sibling_link(&[], Some("1971")), None);
+    }
+
+    #[test]
+    fn rechecks_sibling_links_cached_before_year_matching() {
+        let art = |version, via: &str| ReleaseArt {
+            version,
+            album_id: "1".into(),
+            album_name: String::new(),
+            artwork_url: String::new(),
+            via: via.into(),
+        };
+        assert!(current_art(&art(1, "barcode")));
+        assert!(current_art(&art(1, NAME_SEARCH)));
+        assert!(!current_art(&art(1, SIBLING_LINK)));
+        assert!(current_art(&art(RELEASE_ART_VERSION, SIBLING_LINK)));
     }
 
     #[test]

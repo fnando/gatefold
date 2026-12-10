@@ -322,11 +322,13 @@ For each discovered track:
    release country's storefront (else Apple's default, the US one), then in the album
    artist's country's storefront (from their `MusicBrainz` record, cached at
    `<state-dir>/artist/<id>.mb.json` for the artist-images pass too) when the first has
-   nothing — a worldwide digital release by a Japanese band is sold in Japan, not the US —
-   accepting an album with the same title and artist
+   nothing from the tagged year — a worldwide digital release by a Japanese band is sold
+   in Japan, not the US — accepting an album with the same title and artist
    (ignoring case, accents and punctuation, and Apple's `- EP` / `- Single` suffix) and
    the same track count for single-disc releases, preferring the edition from the tagged
-   year. A match yields the artwork at `…/1500x1500bb.jpg`
+   year. Sibling releases are matched to the tagged year too (the release's `DATE`, else
+   `ORIGINALDATE`): a sibling or search result from another year (a remaster, a reissue)
+   is only taken when neither lookup finds one from the same year. A match yields the artwork at `…/1500x1500bb.jpg`
    (capped at Apple's source size), which is the current digital edition's art. Otherwise
    the front cover comes from `coverartarchive.org/release/{id}/front`, falling back to
    `release-group/{id}/front`. The image is cached at `<state-dir>/art/<sha256(release)>.*`
