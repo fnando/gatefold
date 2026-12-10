@@ -292,9 +292,19 @@ pub fn apple_album_link(release: &Value) -> Option<String> {
         .find_map(apple_album_id)
 }
 
-/// The Apple Music album ids among the releases of a browse response, in order,
-/// each with its release's date (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) when known.
-pub fn apple_albums_in_group(browse: &Value) -> Vec<(String, Option<String>)> {
+/// An Apple Music album linked from a release in a release group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLink {
+    pub album_id: String,
+    /// The release's title, which names an anniversary or deluxe edition.
+    pub title: String,
+    /// The release's date (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`), when known.
+    pub date: Option<String>,
+}
+
+/// The Apple Music albums linked from the releases of a browse response, in
+/// order.
+pub fn apple_albums_in_group(browse: &Value) -> Vec<GroupLink> {
     browse
         .get("releases")
         .and_then(Value::as_array)
@@ -307,7 +317,15 @@ pub fn apple_albums_in_group(browse: &Value) -> Vec<(String, Option<String>)> {
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
                 .map(str::to_string);
-            Some((apple_album_link(release)?, date))
+            Some(GroupLink {
+                album_id: apple_album_link(release)?,
+                title: release
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                date,
+            })
         })
         .collect()
 }
@@ -496,12 +514,14 @@ mod tests {
         let mut dated = release.clone();
         dated["date"] = json!("1997-05-21");
         let browse = json!({ "releases": [ { "relations": [] }, release, dated ] });
+        let link = |date: Option<&str>| GroupLink {
+            album_id: "1097861387".into(),
+            title: String::new(),
+            date: date.map(str::to_string),
+        };
         assert_eq!(
             apple_albums_in_group(&browse),
-            [
-                ("1097861387".to_string(), None),
-                ("1097861387".to_string(), Some("1997-05-21".to_string()))
-            ]
+            [link(None), link(Some("1997-05-21"))]
         );
         assert_eq!(apple_albums_in_group(&json!({ "releases": [] })), vec![]);
     }

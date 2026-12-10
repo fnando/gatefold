@@ -65,21 +65,26 @@ impl Lookup {
         }
     }
 
+    /// The album with this barcode. Apple often answers with every edition
+    /// sharing it (an anniversary deluxe, a cast recording): the one the tags
+    /// describe is picked, see [`album_from`].
     pub fn album_by_barcode<W: RateLimitWaiter>(
         &self,
         barcode: &str,
+        hint: Option<&NameHint>,
         waiter: &W,
     ) -> Result<Option<Album>> {
-        self.lookup(("upc", barcode), waiter)
+        self.lookup(("upc", barcode), hint, waiter)
     }
 
     pub fn album_by_id<W: RateLimitWaiter>(&self, id: &str, waiter: &W) -> Result<Option<Album>> {
-        self.lookup(("id", id), waiter)
+        self.lookup(("id", id), None, waiter)
     }
 
     fn lookup<W: RateLimitWaiter>(
         &self,
         (key, value): (&str, &str),
+        hint: Option<&NameHint>,
         waiter: &W,
     ) -> Result<Option<Album>> {
         let build = || {
@@ -91,7 +96,7 @@ impl Lookup {
                 .query(key, value)
         };
         match self.fetch(build, waiter, "lookup")? {
-            Fetched::Json(value) => Ok(album_from(&value)),
+            Fetched::Json(value) => Ok(album_from(&value, hint)),
             Fetched::NotFound => Ok(None),
             Fetched::BadRequest => bail!("itunes lookup returned 400"),
         }
@@ -184,9 +189,39 @@ enum Fetched {
     BadRequest,
 }
 
-/// The first album collection in a Lookup response that has artwork.
-pub fn album_from(response: &Value) -> Option<Album> {
-    collections(response).find_map(album_result)
+/// The album collection in a Lookup response (with artwork) the tags describe
+/// best: the same title (see [`fold`]) first, then the same track count, then
+/// the same year; the first among equals, and the first without a hint.
+pub fn album_from(response: &Value, hint: Option<&NameHint>) -> Option<Album> {
+    let mut best: Option<((bool, bool, bool), Album)> = None;
+    for result in collections(response) {
+        let Some(album) = album_result(result) else {
+            continue;
+        };
+        let score = hint.map_or((true, true, true), |hint| {
+            let tracks = result.get("trackCount").and_then(Value::as_u64);
+            (
+                same_title(&album.name, &hint.title),
+                hint.track_count
+                    .is_some_and(|wanted| Some(u64::from(wanted)) == tracks),
+                hint.year.is_some()
+                    && same_year(
+                        result.get("releaseDate").and_then(Value::as_str),
+                        hint.year.as_deref(),
+                    ),
+            )
+        });
+        if best.as_ref().is_none_or(|(top, _)| score > *top) {
+            best = Some((score, album));
+        }
+    }
+    best.map(|(_, album)| album)
+}
+
+/// Whether an album name is the tagged title, loosely (see [`fold`]), ignoring
+/// Apple's `- EP` / `- Single` suffix.
+fn same_title(name: &str, title: &str) -> bool {
+    fold(strip_kind(name)) == fold(title)
 }
 
 /// The album collections in a Lookup or Search response.
@@ -227,7 +262,9 @@ pub struct NameHint {
     /// Tracks on the album, when the tags give the total (single-disc only:
     /// Apple counts every disc together, `TRACKTOTAL` one disc).
     pub track_count: Option<u32>,
-    /// Release year, to prefer among several same-named editions.
+    /// Original release year (`ORIGINALDATE`, else `DATE`), to prefer among
+    /// several editions: a remaster or anniversary reissue often comes with
+    /// new artwork, while Apple dates every edition with the original year.
     pub year: Option<String>,
     /// Release country (ISO 3166-1), to search that storefront. Not
     /// `MusicBrainz`'s `XW` (worldwide) or `XE` (Europe): Apple has no such
@@ -254,10 +291,10 @@ impl NameHint {
             artist: artist.to_string(),
             track_count: release.track_total.filter(|_| single_disc),
             year: release
-                .date
+                .original_date
                 .as_deref()
-                .or(release.original_date.as_deref())
-                .and_then(year_of),
+                .and_then(year_of)
+                .or_else(|| release.date.as_deref().and_then(year_of)),
             country: release.release_country.as_deref().and_then(storefront),
             artist_id: meta
                 .musicbrainz_album_artist_id
@@ -292,7 +329,7 @@ pub fn album_by_name(response: &Value, hint: &NameHint) -> Option<(Album, bool)>
                 .unwrap_or("");
             let by = r.get("artistName").and_then(Value::as_str).unwrap_or("");
             let tracks = r.get("trackCount").and_then(Value::as_u64);
-            fold(strip_kind(name)) == title
+            same_title(name, &hint.title)
                 && fold(by) == artist
                 && match (hint.track_count, tracks) {
                     (Some(wanted), Some(got)) => u64::from(wanted) == got,
@@ -389,13 +426,15 @@ pub fn rendition(base: &str, spec: &str) -> String {
 
 // ---- Release artwork resolution ---------------------------------------------
 
-/// 2: sibling release links prefer the tagged year (v1 links from any other
-/// lookup are still good).
+/// 2: barcode lookups and sibling release links pick the edition the tags
+/// describe (title, track count, original year), not Apple's or
+/// `MusicBrainz`'s first; v1 results from a release's own Apple Music link,
+/// the one lookup with a single answer, are still good.
 pub const RELEASE_ART_VERSION: u32 = 2;
 
 /// Whether cached release art can be reused as it is.
 fn current_art(art: &ReleaseArt) -> bool {
-    art.version == RELEASE_ART_VERSION || (art.version == 1 && art.via != SIBLING_LINK)
+    art.version == RELEASE_ART_VERSION || (art.version == 1 && art.via == "musicbrainz link")
 }
 
 const SIBLING_LINK: &str = "sibling release link";
@@ -417,10 +456,11 @@ pub struct ReleaseArt {
 /// Find the Apple Music artwork for a release. Tries, in order: the barcode from
 /// the file's tags; the barcode or Apple link on the `MusicBrainz` release; an
 /// Apple link on any other release in the same release group; a search by the
-/// tagged title and artist (`hint`). The last two are matched to the tagged
-/// release year: a sibling or search result from another year (a remaster, a
-/// reissue) is only taken when neither finds one from the same year, the
-/// sibling first. A hit is cached per release; `None` records a miss.
+/// tagged title and artist (`hint`). Where several editions come back (a
+/// barcode lookup, the siblings), the one with the tagged title, track count
+/// and original year wins. A sibling or search result that isn't the tagged
+/// title from the original year (a remaster, an anniversary reissue) is only
+/// taken when neither finds one that is, the sibling first. A hit is cached per release; `None` records a miss.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_release_art<W: RateLimitWaiter>(
     state: &State,
@@ -446,7 +486,7 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
     let mut found: Option<(Album, &str)> = None;
     if let Some(barcode) = &tagged {
         found = lookup
-            .album_by_barcode(barcode, waiter)?
+            .album_by_barcode(barcode, hint, waiter)?
             .map(|a| (a, "barcode"));
     }
     if found.is_none() {
@@ -457,14 +497,14 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
             waiter,
             release,
             tagged.is_some(),
+            hint,
             recheck,
         )?;
     }
-    let year = hint.and_then(|h| h.year.as_deref());
     let mut other_year: Option<(Album, &str)> = None;
     if found.is_none()
         && let Some(group) = group
-        && let Some((album, same)) = via_group(state, mb, lookup, waiter, group, year, recheck)?
+        && let Some((album, same)) = via_group(state, mb, lookup, waiter, group, hint, recheck)?
     {
         if same {
             found = Some((album, SIBLING_LINK));
@@ -502,6 +542,7 @@ pub fn resolve_release_art<W: RateLimitWaiter>(
 
 /// Look the album up through the `MusicBrainz` release itself: its barcode (unless
 /// the tags already supplied one that failed), then its Apple Music link.
+#[allow(clippy::too_many_arguments)]
 fn via_release<W: RateLimitWaiter>(
     state: &State,
     mb: &musicbrainz::Client,
@@ -509,6 +550,7 @@ fn via_release<W: RateLimitWaiter>(
     waiter: &W,
     release: &str,
     barcode_tried: bool,
+    hint: Option<&NameHint>,
     recheck: bool,
 ) -> Result<Option<(Album, &'static str)>> {
     let cached = if recheck {
@@ -527,7 +569,7 @@ fn via_release<W: RateLimitWaiter>(
     if !barcode_tried
         && let Some(barcode) =
             musicbrainz::release_barcode(&json).and_then(|b| normalize_barcode(&b))
-        && let Some(album) = lookup.album_by_barcode(&barcode, waiter)?
+        && let Some(album) = lookup.album_by_barcode(&barcode, hint, waiter)?
     {
         return Ok(Some((album, "musicbrainz barcode")));
     }
@@ -540,8 +582,8 @@ fn via_release<W: RateLimitWaiter>(
 }
 
 /// Look the album up through an Apple Music link on any sibling release in the
-/// release group (one browse request covers them all), preferring a release
-/// from `year`. Paired with whether it is from that year (always, without one).
+/// release group (one browse request covers them all), preferring the one the
+/// tags describe (see [`sibling_link`]). Paired with whether it is that.
 #[allow(clippy::too_many_arguments)]
 fn via_group<W: RateLimitWaiter>(
     state: &State,
@@ -549,7 +591,7 @@ fn via_group<W: RateLimitWaiter>(
     lookup: &Lookup,
     waiter: &W,
     group: &str,
-    year: Option<&str>,
+    hint: Option<&NameHint>,
     recheck: bool,
 ) -> Result<Option<(Album, bool)>> {
     let cached = if recheck {
@@ -565,20 +607,36 @@ fn via_group<W: RateLimitWaiter>(
     else {
         return Ok(None);
     };
-    let Some((id, same)) = sibling_link(&musicbrainz::apple_albums_in_group(&browse), year) else {
+    let Some((id, same)) = sibling_link(&musicbrainz::apple_albums_in_group(&browse), hint) else {
         return Ok(None);
     };
     Ok(lookup.album_by_id(&id, waiter)?.map(|album| (album, same)))
 }
 
-/// The sibling's Apple album to look up: the first from `year`, else the
-/// first; paired with whether it is from that year.
-fn sibling_link(links: &[(String, Option<String>)], year: Option<&str>) -> Option<(String, bool)> {
-    links
-        .iter()
-        .find(|(_, date)| same_year(date.as_deref(), year))
-        .map(|(id, _)| (id.clone(), true))
-        .or_else(|| links.first().map(|(id, _)| (id.clone(), false)))
+/// The sibling's Apple album to look up: the first with the tagged title (an
+/// anniversary edition is titled as one) from the original year, else the
+/// first with the title, else the first from the year, else the first. Paired
+/// with whether it has both (always, without a hint).
+fn sibling_link(
+    links: &[musicbrainz::GroupLink],
+    hint: Option<&NameHint>,
+) -> Option<(String, bool)> {
+    let score = |link: &musicbrainz::GroupLink| {
+        hint.map_or((true, true), |hint| {
+            (
+                same_title(&link.title, &hint.title),
+                same_year(link.date.as_deref(), hint.year.as_deref()),
+            )
+        })
+    };
+    let mut best: Option<((bool, bool), &musicbrainz::GroupLink)> = None;
+    for link in links {
+        let score = score(link);
+        if best.as_ref().is_none_or(|(top, _)| score > *top) {
+            best = Some((score, link));
+        }
+    }
+    best.map(|((title, year), link)| (link.album_id.clone(), title && year))
 }
 
 /// Look the album up by what the tags call it, for releases `MusicBrainz` holds
@@ -770,7 +828,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            album_from(&response),
+            album_from(&response, None),
             Some(Album {
                 id: "1097861387".into(),
                 name: "OK Computer".into(),
@@ -778,7 +836,7 @@ mod tests {
             })
         );
         assert_eq!(
-            album_from(&json!({ "resultCount": 0, "results": [] })),
+            album_from(&json!({ "resultCount": 0, "results": [] }), None),
             None
         );
     }
@@ -854,26 +912,96 @@ mod tests {
     }
 
     #[test]
-    fn prefers_the_sibling_release_from_the_tagged_year() {
-        let links = [
-            ("2011".to_string(), Some("2011-09-26".to_string())),
-            ("none".to_string(), None),
-            ("1971".to_string(), Some("1971-11".to_string())),
-        ];
-        assert_eq!(
-            sibling_link(&links, Some("1971")),
-            Some(("1971".into(), true))
-        );
-        assert_eq!(
-            sibling_link(&links, Some("1990")),
-            Some(("2011".into(), false))
-        );
-        assert_eq!(sibling_link(&links, None), Some(("2011".into(), true)));
-        assert_eq!(sibling_link(&[], Some("1971")), None);
+    fn picks_the_edition_the_tags_describe_from_a_barcode_lookup() {
+        // What Apple answers for Green Day's American Idiot and nimrod. barcodes.
+        let response = json!({ "results": [
+            search_result(366_916_135, "Green Day",
+                "American Idiot (The Original Broadway Cast Recording)", 22, "2010-04-13"),
+            search_result(207_192_731, "Green Day", "American Idiot (Deluxe Edition)", 13, "2004-09-21"),
+            search_result(1_161_539_183, "Green Day", "American Idiot", 13, "2004-09-21"),
+        ]});
+        let mut h = hint("American Idiot", "Green Day");
+        h.track_count = Some(13);
+        h.year = Some("2004".into());
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1161539183");
+        assert_eq!(album_from(&response, None).unwrap().id, "366916135");
+
+        let response = json!({ "results": [
+            search_result(1_649_630_743, "Green Day", "Nimrod (25th Anniversary Edition)", 52, "1997-10-14"),
+            search_result(1_159_778_204, "Green Day", "Nimrod", 18, "1997-10-14"),
+        ]});
+        let mut h = hint("nimrod.", "Green Day");
+        h.track_count = Some(18);
+        h.year = Some("1997".into());
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1159778204");
+
+        // Tagged as the anniversary release, several discs: the title decides.
+        let response = json!({ "results": [
+            search_result(1_842_629_912, "Green Day", "Warning (25th Anniversary Deluxe Edition)", 49, "2025-11-14"),
+            search_result(1_160_081_195, "Green Day", "Warning:", 12, "2000-10-03"),
+        ]});
+        let mut h = hint("Warning:", "Green Day");
+        h.track_count = None;
+        h.year = Some("2000".into());
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1160081195");
+        // No title matches: the track count, then the year, then the first.
+        h.title = "Something Else".into();
+        h.track_count = Some(49);
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1842629912");
+        h.track_count = None;
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1160081195");
+        h.year = None;
+        assert_eq!(album_from(&response, Some(&h)).unwrap().id, "1842629912");
     }
 
     #[test]
-    fn rechecks_sibling_links_cached_before_year_matching() {
+    fn prefers_the_sibling_release_with_the_tagged_title_and_year() {
+        let link = |id: &str, title: &str, date: Option<&str>| musicbrainz::GroupLink {
+            album_id: id.into(),
+            title: title.into(),
+            date: date.map(str::to_string),
+        };
+        // Green Day's Dookie release group, in MusicBrainz's order.
+        let links = [
+            link(
+                "1702070738",
+                "Dookie (30th anniversary deluxe edition)",
+                Some("2023-09-29"),
+            ),
+            link("1160081985", "Dookie", Some("2016-10-07")),
+            link("5132583", "Dookie", Some("2012-09-26")),
+        ];
+        let mut h = hint("Dookie", "Green Day");
+        h.year = Some("1994".into());
+        assert_eq!(
+            sibling_link(&links, Some(&h)),
+            Some(("1160081985".into(), false)),
+            "the title, though not from 1994"
+        );
+        h.year = Some("2012".into());
+        assert_eq!(
+            sibling_link(&links, Some(&h)),
+            Some(("5132583".into(), true))
+        );
+        h.title = "Other".into();
+        assert_eq!(
+            sibling_link(&links, Some(&h)),
+            Some(("5132583".into(), false))
+        );
+        h.year = None;
+        assert_eq!(
+            sibling_link(&links, Some(&h)),
+            Some(("1702070738".into(), false))
+        );
+        assert_eq!(
+            sibling_link(&links, None),
+            Some(("1702070738".into(), true))
+        );
+        assert_eq!(sibling_link(&[], Some(&h)), None);
+    }
+
+    #[test]
+    fn looks_up_again_what_was_cached_before_picking_editions() {
         let art = |version, via: &str| ReleaseArt {
             version,
             album_id: "1".into(),
@@ -881,9 +1009,11 @@ mod tests {
             artwork_url: String::new(),
             via: via.into(),
         };
-        assert!(current_art(&art(1, "barcode")));
-        assert!(current_art(&art(1, NAME_SEARCH)));
+        assert!(current_art(&art(1, "musicbrainz link")));
+        assert!(!current_art(&art(1, "barcode")));
+        assert!(!current_art(&art(1, "musicbrainz barcode")));
         assert!(!current_art(&art(1, SIBLING_LINK)));
+        assert!(!current_art(&art(1, NAME_SEARCH)));
         assert!(current_art(&art(RELEASE_ART_VERSION, SIBLING_LINK)));
     }
 
@@ -920,13 +1050,17 @@ mod tests {
 
         meta.album_artist_name = Some("Various Artists".into());
         meta.release.disc_total = Some(2);
-        meta.release.date = None;
+        meta.release.date = Some("2009-06-16".into());
         meta.release.original_date = Some("1999".into());
         meta.release.release_country = Some("JP".into());
         let h = NameHint::from_tags(&meta).unwrap();
         assert_eq!(h.artist, "Various Artists");
         assert_eq!(h.track_count, None, "several discs: Apple counts them all");
-        assert_eq!(h.year.as_deref(), Some("1999"));
+        assert_eq!(
+            h.year.as_deref(),
+            Some("1999"),
+            "the original year, not a reissue's"
+        );
         assert_eq!(h.country.as_deref(), Some("jp"));
 
         // Worldwide and Europe aren't storefronts; Apple refuses them.

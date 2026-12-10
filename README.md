@@ -326,9 +326,13 @@ For each discovered track:
    in Japan, not the US — accepting an album with the same title and artist
    (ignoring case, accents and punctuation, and Apple's `- EP` / `- Single` suffix) and
    the same track count for single-disc releases, preferring the edition from the tagged
-   year. Sibling releases are matched to the tagged year too (the release's `DATE`, else
-   `ORIGINALDATE`): a sibling or search result from another year (a remaster, a reissue)
-   is only taken when neither lookup finds one from the same year. A match yields the artwork at `…/1500x1500bb.jpg`
+   original year (`ORIGINALDATE`, else `DATE`). Where a lookup answers with several
+   editions (Apple's barcode lookup often lists an anniversary deluxe or a cast recording
+   first; a release group lists every reissue), the one with the tagged title wins, then
+   the tagged track count, then the original year, so a reissue's or anniversary
+   edition's new artwork (and its missing animated cover) isn't picked for the original.
+   A sibling or search result that isn't the tagged title from the original year is only
+   taken when neither lookup finds one that is. A match yields the artwork at `…/1500x1500bb.jpg`
    (capped at Apple's source size), which is the current digital edition's art. Otherwise
    the front cover comes from `coverartarchive.org/release/{id}/front`, falling back to
    `release-group/{id}/front`. The image is cached at `<state-dir>/art/<sha256(release)>.*`
