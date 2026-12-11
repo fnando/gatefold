@@ -26,8 +26,8 @@ impl Archived {
 }
 
 /// Where an artist folder's previous files go when `--replace-artist-images`
-/// overwrites them: an archive folder under the artist folder's hidden
-/// `.gatefold-archive/` (`primary/` for avatars, `backdrops/` for still and
+/// overwrites them: an archive folder in the artist folder's archive
+/// (`primary/` for avatars, `backdrops/` for still and
 /// motion backdrops, `logos/` for logos), with the run's date in the name so
 /// repeated replace runs keep a history.
 pub struct Revisions {
@@ -179,6 +179,7 @@ pub fn relocate(file: &Path, archive_dir: &Path) -> Result<()> {
     if find_archived(archive_dir, &digest)?.is_some() {
         fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
         let _ = fs::remove_file(digest_path(file));
+        let _ = fs::remove_file(next_to(file));
         return Ok(());
     }
     let name = file.file_name().unwrap_or_default();
@@ -197,6 +198,7 @@ pub fn relocate(file: &Path, archive_dir: &Path) -> Result<()> {
     fs::rename(file, &target)
         .with_context(|| format!("moving {} to {}", file.display(), target.display()))?;
     let _ = fs::remove_file(digest_path(file));
+    let _ = fs::remove_file(next_to(file));
     write_digest(&target, &digest)
 }
 
@@ -228,11 +230,19 @@ fn find_archived(archive_dir: &Path, digest: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn digest_path(file: &Path) -> PathBuf {
+/// Where the oldest layout kept `file`'s digest: next to it (see
+/// [`crate::writer::migrate_archives`]).
+fn next_to(file: &Path) -> PathBuf {
     let mut name = file.as_os_str().to_os_string();
     name.push(".");
     name.push(DIGEST_EXT);
     PathBuf::from(name)
+}
+
+/// Where `file`'s digest sidecar is: next to it, or in its folder's store
+/// (see [`crate::store`]).
+fn digest_path(file: &Path) -> PathBuf {
+    crate::store::digest_of(file)
 }
 
 /// The SHA-256 of `file`, from its sidecar when present and well-formed, else
@@ -281,6 +291,9 @@ pub fn update_digest(file: &Path, digest: &str) -> Result<()> {
 /// Write (or refresh) the digest sidecar next to `file`.
 pub fn write_digest(file: &Path, digest: &str) -> Result<()> {
     let sidecar = digest_path(file);
+    if let Some(parent) = sidecar.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
     fs::write(&sidecar, format!("{digest}\n"))
         .with_context(|| format!("writing {}", sidecar.display()))
 }
@@ -356,7 +369,8 @@ mod tests {
         fs::create_dir_all(&artist).unwrap();
         let revisions = Revisions::new();
         let date = revisions.date();
-        let archive = artist.join("primary");
+        let archive = crate::store::archive_of(&artist).join("primary");
+        let _ = fs::remove_dir_all(&archive);
         let current = artist.join("folder.jpg");
 
         fs::write(&current, b"one").unwrap();
@@ -368,7 +382,7 @@ mod tests {
         assert!(!current.exists());
         assert_eq!(fs::read(&first_path).unwrap(), b"one");
         assert_eq!(
-            fs::read_to_string(archive.join(format!("folder-{date}.jpg.sha256")))
+            fs::read_to_string(crate::store::digest_of(&first_path))
                 .unwrap()
                 .trim(),
             digest_bytes(b"one")
@@ -404,7 +418,7 @@ mod tests {
             old,
             Archived::Duplicate(archive.join("folder-2020-01-01.jpg"))
         );
-        assert!(archive.join("folder-2020-01-01.jpg.sha256").is_file());
+        assert!(crate::store::digest_of(&archive.join("folder-2020-01-01.jpg")).is_file());
 
         fs::remove_dir_all(&root).unwrap();
     }

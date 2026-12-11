@@ -176,6 +176,16 @@ pub struct General {
     /// Default: `$XDG_DATA_HOME/gatefold`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<String>,
+    /// Where gatefold keeps its files for each library folder (the archive,
+    /// keep and skip markers, image digests), under the folder's absolute path
+    /// Default: `<state_dir>/store`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_dir: Option<String>,
+    /// Local path prefix → the path the store files it under, for a library
+    /// mounted at different paths on different machines:
+    /// `{ "/Volumes/Music" = "/mnt/music" }`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_map: BTreeMap<String, String>,
     pub delay_ms: u64,
     /// Default: `gatefold/<version> (+repo)`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +219,8 @@ impl Default for General {
         Self {
             library: Vec::new(),
             state_dir: None,
+            store_dir: None,
+            path_map: BTreeMap::new(),
             delay_ms: 300,
             user_agent: None,
             write_nfo: false,
@@ -438,6 +450,24 @@ impl Config {
             .map(expand)
     }
 
+    /// The configured store dir, with `~` expanded.
+    pub fn store_dir(&self) -> Option<PathBuf> {
+        self.general
+            .store_dir
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(expand)
+    }
+
+    /// The configured path map, `(local, canonical)`, with `~` expanded.
+    pub fn path_map(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.general
+            .path_map
+            .iter()
+            .map(|(local, canonical)| (expand(local), expand(canonical)))
+            .collect()
+    }
+
     /// The token to sign in to the web UI, when one is set.
     pub fn token(&self) -> Option<String> {
         resolve(&self.server.token)
@@ -473,9 +503,6 @@ impl Config {
             && let Some(dir) = self.library().into_iter().next()
         {
             cli.dir = dir;
-        }
-        if !given("state_dir") {
-            cli.state_dir = cli.state_dir.take().or_else(|| self.state_dir());
         }
         if !given("delay_ms") {
             cli.delay_ms = self.general.delay_ms;

@@ -5,11 +5,11 @@
 //! both spellings side by side.
 //!
 //! [`scan`] finds them; [`fix`] keeps one file under the expected name and
-//! moves any other spelling into the folder's `.gatefold-archive/`, dated.
+//! moves any other spelling into the folder's archive, dated.
 
 use crate::revision::{self, Revisions};
 use crate::scanner;
-use crate::writer::{self, ARCHIVE_DIR, ArtistImage};
+use crate::writer::{self, ArtistImage};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -103,11 +103,10 @@ pub fn scan_dir(dir: &Path) -> Vec<Problem> {
         .collect()
 }
 
-/// Problems anywhere under `root` (never inside `.gatefold-archive/`).
+/// Problems anywhere under `root`.
 pub fn scan(root: &Path) -> Vec<Problem> {
     walkdir::WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| e.file_name() != ARCHIVE_DIR)
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_dir())
         .flat_map(|e| scan_dir(e.path()))
@@ -149,7 +148,7 @@ pub fn fix(problem: &Problem, revisions: &Revisions) -> Result<Fixed> {
     let archive_dir = if lyrics {
         writer::lyrics_archive_dir(dir)
     } else {
-        dir.join(ARCHIVE_DIR).join("case")
+        crate::store::archive_of(dir).join("case")
     };
     let mut archived = Vec::new();
     for other in found {

@@ -338,7 +338,7 @@ impl Daemon {
 /// until SIGINT/SIGTERM.
 pub fn start(cli: Cli) -> Result<()> {
     let config = config::get();
-    let state_dir = crate::resolve_state_dir(cli.state_dir.as_ref())?;
+    let state_dir = crate::resolve_state_dir()?;
     let _lock = lock::acquire(&state_dir.join("gatefold.lock"))?;
     let interrupted = Db::open_in(&state_dir)?.interrupt_running()?;
     if interrupted > 0 {

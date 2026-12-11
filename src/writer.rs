@@ -22,19 +22,14 @@ const COVER_FILENAMES: &[&str] = &[
     "folder.png",
 ];
 
-/// Hidden folder in each artist folder holding replaced artist files. Jellyfin
-/// ignores dot-prefixed paths (`**/.*` in its built-in ignore list), so archived
-/// images and videos are never indexed or played as theme videos.
-pub const ARCHIVE_DIR: &str = ".gatefold-archive";
-
 /// An album folder's animated cover (Apple Music's square motion artwork).
 /// Jellyfin's music libraries index no video files, so it's never taken for a
 /// track there; gatefold's own scan skips it by name (see `scanner::is_audio`).
 pub const COVER_VIDEO: &str = "cover.mp4";
 
-/// Where archives lived before [`ARCHIVE_DIR`] (`primary/`, `backdrops/`,
-/// `logos/` in the artist folder itself), with the stem of the files archived
-/// there and their subfolder under [`ARCHIVE_DIR`] now.
+/// Where the oldest versions archived (`primary/`, `backdrops/`, `logos/` in
+/// the artist folder itself), with the stem of the files archived there and
+/// their subfolder in the artist folder's archive now.
 const LEGACY_ARCHIVES: [(&str, &str); 3] = [
     ("primary", "folder"),
     ("backdrops", "backdrop"),
@@ -88,14 +83,14 @@ impl ArtistImage {
     }
 
     /// Folder of the artist folder `dir` that keeps replaced versions of this
-    /// file: `.gatefold-archive/primary`, `…/backdrops` or `…/logos`.
+    /// file: the archive's `primary/`, `backdrops/` or `logos/`.
     pub fn archive_dir(self, dir: &Path) -> PathBuf {
         let sub = match self {
             ArtistImage::Avatar => "primary",
             ArtistImage::Backdrop | ArtistImage::Video => "backdrops",
             ArtistImage::Logo => "logos",
         };
-        dir.join(ARCHIVE_DIR).join(sub)
+        crate::store::archive_of(dir).join(sub)
     }
 
     /// Where this file goes, relative to the artist folder (for logs).
@@ -183,15 +178,16 @@ pub fn existing_cover_video(dir: &Path) -> Option<PathBuf> {
     crate::paths::find_ignoring_case(dir, COVER_VIDEO)
 }
 
-/// Where a folder's replaced `.lrc` files go: its hidden `.gatefold-archive/lyrics/`.
+/// Where a folder's replaced `.lrc` files go: its archive's `lyrics/` (see
+/// [`crate::store`]).
 pub fn lyrics_archive_dir(dir: &Path) -> PathBuf {
-    dir.join(ARCHIVE_DIR).join("lyrics")
+    crate::store::archive_of(dir).join("lyrics")
 }
 
-/// Where a folder's replaced covers go: its hidden `.gatefold-archive/covers/`,
-/// dated, where the web UI restores them from (an upload archives there too).
+/// Where a folder's replaced covers go: its archive's `covers/`, dated, where
+/// the web UI restores them from (an upload archives there too).
 pub fn covers_archive_dir(dir: &Path) -> PathBuf {
-    dir.join(ARCHIVE_DIR).join("covers")
+    crate::store::archive_of(dir).join("covers")
 }
 
 /// Whether the `.lrc` at `lrc` holds no timed line: plain lyrics where synced
@@ -242,7 +238,7 @@ fn is_timed_line(line: &str) -> bool {
 
 /// Write `synced` lyrics to `<stem>.lrc` next to the track. An existing file is
 /// kept, unless it has no timestamps ([`lrc_is_unsynced`]): then it's moved
-/// into the folder's `.gatefold-archive/lyrics/`, dated, and replaced. Returns
+/// into the folder's archive (`lyrics/`), dated, and replaced. Returns
 /// what happened (on a `dry_run`, what would, with nothing written).
 pub fn write_lrc(path: &Path, synced: &str, revisions: &Revisions, dry_run: bool) -> Result<Write> {
     let lrc = scanner::lrc_path_for(path);
@@ -473,7 +469,7 @@ pub fn existing_cover_sidecar(dir: &Path) -> Option<PathBuf> {
 
 /// Write `cover.<ext>` into the track's folder. An existing `cover.*` is kept
 /// unless `replace` is set and the bytes differ, in which case the previous file
-/// is archived, dated, in the folder's `.gatefold-archive/covers/` (unless an
+/// is archived, dated, in the folder's archive (`covers/`) (unless an
 /// identical file is there already) and swapped out. A
 /// folder whose cover is some other file (`folder.jpg`) is left alone. On a
 /// `dry_run`, returns what would happen, with nothing written.
@@ -518,7 +514,7 @@ pub fn write_cover_sidecar(
 /// Write the animated cover `art` to album folder `dir` as [`COVER_VIDEO`].
 /// An existing one is left alone unless `replace`, and never rewritten with
 /// the same contents; a replaced one is archived, dated, in the folder's
-/// `.gatefold-archive/covers/`. Returns what
+/// archive (`covers/`). Returns what
 /// happened (on a `dry_run`, what would, with nothing written).
 pub fn write_cover_video(
     dir: &Path,
@@ -554,7 +550,7 @@ pub fn write_cover_video(
 
 /// Move archives left by earlier versions in `primary/`, `backdrops/` and
 /// `logos/` of artist folder `dir` (where Jellyfin indexes them, and plays old
-/// motion backdrops as theme videos) into [`ARCHIVE_DIR`]. Only dated archive
+/// motion backdrops as theme videos) into its archive in the store. Only dated archive
 /// files (`folder-2026-01-31.jpg`, `backdrop-2026-01-31-2.mp4`, …) and their
 /// digest sidecars move; the current `backdrops/backdrop.mp4` and anything else
 /// stay, and a legacy folder is removed once empty. Returns how many files moved.
@@ -565,7 +561,7 @@ pub fn migrate_archives(dir: &Path) -> Result<usize> {
         let Ok(entries) = fs::read_dir(&legacy) else {
             continue;
         };
-        let target = dir.join(ARCHIVE_DIR).join(sub);
+        let target = crate::store::archive_of(dir).join(sub);
         for entry in entries {
             let path = entry
                 .with_context(|| format!("reading {}", legacy.display()))?
@@ -888,7 +884,10 @@ mod tests {
                 write_artist_image(&dir, kind, &new_art, true, &revisions, false).unwrap();
             assert_eq!(wrote, Write::Replaced);
             let stem = kind.stem();
-            let archived = format!("{ARCHIVE_DIR}/{sub}/{stem}-{date}.{ext}");
+            let archived = crate::store::archive_of(&dir)
+                .join(format!("{sub}/{stem}-{date}.{ext}"))
+                .display()
+                .to_string();
             assert_eq!(kept.as_deref(), Some(archived.as_str()));
             assert_eq!(fs::read(dir.join(&archived)).unwrap(), old.as_bytes());
         }
@@ -941,6 +940,7 @@ mod tests {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         fs::write(dir.join("primary/folder-2026-01-31.jpg"), b"a1").unwrap();
+        // The oldest layout kept digests next to the files.
         fs::write(dir.join("primary/folder-2026-01-31.jpg.sha256"), b"stale\n").unwrap();
         fs::write(dir.join("primary/folder-2026-01-31-2.jpg"), b"a2").unwrap();
         fs::write(dir.join("backdrops/backdrop.mp4"), b"current video").unwrap();
@@ -949,7 +949,7 @@ mod tests {
         fs::write(dir.join("backdrops/clip.mp4"), b"user's own").unwrap();
         fs::write(dir.join("logos/logo-2026-03-01.png"), b"l1").unwrap();
         // Already archived under the new layout: the legacy duplicate is dropped.
-        let primary = dir.join(ARCHIVE_DIR).join("primary");
+        let primary = crate::store::archive_of(&dir).join("primary");
         fs::create_dir_all(&primary).unwrap();
         fs::write(primary.join("folder-2025-12-01.jpg"), b"a2").unwrap();
 
@@ -960,15 +960,17 @@ mod tests {
             "a second run is a no-op"
         );
 
-        let archive = dir.join(ARCHIVE_DIR);
+        let archive = crate::store::archive_of(&dir);
         assert_eq!(
             fs::read(archive.join("primary/folder-2026-01-31.jpg")).unwrap(),
             b"a1"
         );
         assert_eq!(
-            fs::read_to_string(archive.join("primary/folder-2026-01-31.jpg.sha256"))
-                .unwrap()
-                .trim(),
+            fs::read_to_string(crate::store::digest_of(
+                &archive.join("primary/folder-2026-01-31.jpg")
+            ))
+            .unwrap()
+            .trim(),
             crate::state::digest_bytes(b"a1"),
             "a malformed sidecar is recomputed"
         );
@@ -1097,7 +1099,12 @@ mod tests {
             write_artist_image(&dir, ArtistImage::Avatar, &new, true, &revisions, true).unwrap(),
             (
                 Write::Replaced,
-                Some(format!("{ARCHIVE_DIR}/primary/folder-{date}.jpg"))
+                Some(
+                    crate::store::archive_of(&dir)
+                        .join(format!("primary/folder-{date}.jpg"))
+                        .display()
+                        .to_string()
+                )
             )
         );
         assert_eq!(
@@ -1106,7 +1113,12 @@ mod tests {
         );
         assert_eq!(
             archive_alternative(&dir, ArtistImage::Avatar, &new, &revisions, true).unwrap(),
-            Some(format!("{ARCHIVE_DIR}/primary/folder-{date}.jpg"))
+            Some(
+                crate::store::archive_of(&dir)
+                    .join(format!("primary/folder-{date}.jpg"))
+                    .display()
+                    .to_string()
+            )
         );
         assert_eq!(
             archive_alternative(&dir, ArtistImage::Avatar, &old, &revisions, true).unwrap(),
@@ -1124,7 +1136,12 @@ mod tests {
             write_artist_image(&dir, ArtistImage::Avatar, &new, true, &revisions, false).unwrap(),
             (
                 Write::Replaced,
-                Some(format!("{ARCHIVE_DIR}/primary/folder-{date}.jpg"))
+                Some(
+                    crate::store::archive_of(&dir)
+                        .join(format!("primary/folder-{date}.jpg"))
+                        .display()
+                        .to_string()
+                )
             )
         );
         fs::remove_dir_all(&dir).unwrap();

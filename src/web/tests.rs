@@ -167,7 +167,7 @@ async fn the_library_filters_by_missing_image() {
 
     // A skipped image counts as missing.
     let marker = crate::skip::marker_name(&crate::state::digest_bytes(b"\x89PNGlogo"));
-    std::fs::write(s.library().join("AFI").join(marker), b"").unwrap();
+    crate::store::touch(&crate::store::files_of(&s.library().join("AFI")).join(marker));
     let (_, _, body) = send(&s.web, get("/library?missing=logo")).await;
     assert!(body.contains("AFI"), "{body}");
 }
@@ -218,10 +218,10 @@ async fn marker_actions_write_and_remove_markers_and_are_recorded() {
             .unwrap()
             .starts_with("/artist?dir=")
     );
-    assert!(s.library().join("AFI/.gatefold-logo-keep").is_file());
+    assert!(crate::keep::marker_path(&s.library().join("AFI"), ".gatefold-logo-keep").is_file());
 
     send(&s.web, form(&s.web, "/actions/file/unkeep", &path)).await;
-    assert!(!s.library().join("AFI/.gatefold-logo-keep").exists());
+    assert!(!crate::keep::marker_path(&s.library().join("AFI"), ".gatefold-logo-keep").exists());
 
     send(&s.web, form(&s.web, "/actions/file/skip", &path)).await;
     assert!(crate::skip::rejected(&logo));
@@ -231,7 +231,7 @@ async fn marker_actions_write_and_remove_markers_and_are_recorded() {
     let album = s.library().join("AFI/Sing the Sorrow");
     let dir = format!("dir={}", data::encode(&album.display().to_string()));
     send(&s.web, form(&s.web, "/actions/folder/keep", &dir)).await;
-    assert!(album.join(".gatefold-keep").is_file());
+    assert!(crate::keep::marker_path(&album, ".gatefold-keep").is_file());
 
     let (_, _, changes) = send(&s.web, get("/changes")).await;
     for text in ["Kept", "Stopped keeping", "Skipped", "Took back a skip"] {
@@ -418,8 +418,8 @@ async fn uploads_replace_and_keep_or_skip() {
             .contains("Uploaded%20logo.png")
     );
     assert_eq!(std::fs::read(artist.join("logo.png")).unwrap(), png);
-    assert!(artist.join(".gatefold-logo-keep").is_file());
-    let archived = std::fs::read_dir(artist.join(".gatefold-archive/logos"))
+    assert!(crate::keep::marker_path(&artist, ".gatefold-logo-keep").is_file());
+    let archived = std::fs::read_dir(crate::store::archive_of(&artist).join("logos"))
         .unwrap()
         .count();
     assert!(archived >= 1, "the old logo is archived");
@@ -530,7 +530,7 @@ async fn archived_covers_are_listed_and_restored() {
 
     let (_, _, page) = send(&s.web, get(&data::album_link(&album))).await;
     assert!(page.contains("Archive · 1"), "{page}");
-    let archived = std::fs::read_dir(album.join(".gatefold-archive/covers"))
+    let archived = std::fs::read_dir(crate::store::archive_of(&album).join("covers"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|e| e == "jpg"))
@@ -549,7 +549,7 @@ async fn archived_covers_are_listed_and_restored() {
             .contains("Restored%20cover.jpg")
     );
     assert_eq!(std::fs::read(album.join("cover.jpg")).unwrap(), first);
-    assert!(album.join(".gatefold-cover-keep").is_file());
+    assert!(crate::keep::marker_path(&album, ".gatefold-cover-keep").is_file());
     assert!(
         crate::skip::rejects(&album, second),
         "the replaced cover is skipped"

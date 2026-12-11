@@ -84,7 +84,7 @@ struct ApplePin {
     apple_id: String,
 }
 
-/// On-disk cache rooted at `--state-dir` (see [`default_dir`]), holding parallel trees:
+/// On-disk cache rooted at the config's `state_dir` (see [`default_dir`]), holding parallel trees:
 /// `metadata/<digest>.json` (extracted tags), `lrc/<digest>.json` (lyrics
 /// responses), `art/<digest>.{json,<ext>}` (downloaded images, cover and artist
 /// alike), `artist/<mbid>.{mb.json,wikidata.json,apple.json,json,miss}` (per-artist

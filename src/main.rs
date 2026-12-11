@@ -1,6 +1,7 @@
 mod album_archive;
 mod apple;
 mod archive;
+
 mod artist;
 mod backup;
 mod casefix;
@@ -33,6 +34,7 @@ mod scanner;
 mod shutdown;
 mod skip;
 mod state;
+mod store;
 mod tracklist;
 mod verify;
 mod video;
@@ -62,8 +64,10 @@ fn main() -> Result<()> {
     let config = config::init(config::flag_from_args(std::env::args().skip(1)))?;
     config::export_env(config);
     let matches = Cli::command().get_matches();
+    cli::reject_run_flags(&matches).unwrap_or_else(|err| err.exit());
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     config.apply(&mut cli, &matches);
+    init_store()?;
 
     if matches!(cli.command, Some(cli::Command::Run)) {
         return daemon::start(cli);
@@ -80,7 +84,7 @@ fn main() -> Result<()> {
         libraries if !dir_given && !libraries.is_empty() => libraries,
         _ => vec![cli.dir.clone()],
     };
-    let state_dir = resolve_state_dir(cli.state_dir.as_ref())?;
+    let state_dir = resolve_state_dir()?;
     for dir in dirs {
         let cli = Cli { dir, ..cli.clone() };
         let recorder = open_recorder(&state_dir, &cli);
@@ -580,12 +584,25 @@ fn track_metadata(state: &State, track: &Track) -> Result<TrackMetadata> {
     refresh_metadata(state, track, &digest, cached)
 }
 
-/// `--state-dir`, else `$XDG_DATA_HOME/gatefold` or `~/.local/share/gatefold`.
-fn resolve_state_dir(given: Option<&PathBuf>) -> Result<PathBuf> {
-    match given.cloned().or_else(|| config::get().state_dir()) {
+/// Set where gatefold keeps its files for each library folder: the config's
+/// `store_dir`, else `store/` in the state dir, with its `path_map` applied.
+fn init_store() -> Result<()> {
+    let config = config::get();
+    let root = match config.store_dir() {
+        Some(dir) => dir,
+        None => resolve_state_dir()?.join("store"),
+    };
+    store::init(store::Store::new(&root, config.path_map()));
+    Ok(())
+}
+
+/// The config's `state_dir`, else `$XDG_DATA_HOME/gatefold` or
+/// `~/.local/share/gatefold`.
+fn resolve_state_dir() -> Result<PathBuf> {
+    match config::get().state_dir() {
         Some(dir) => Ok(dir),
         None => state::default_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
-            .context("no --state-dir given and neither $XDG_DATA_HOME nor $HOME is set"),
+            .context("no state_dir in the config and neither $XDG_DATA_HOME nor $HOME is set"),
     }
 }
 
@@ -641,17 +658,10 @@ fn jellyfin_options<'a>(
 /// file even under the same name, then push its images (`gatefold jellyfin
 /// refresh` on that folder). Trouble is reported; the restore itself already
 /// succeeded.
-fn rescan_in_jellyfin(dir: &Path, server: (&str, &str), state_dir: Option<&PathBuf>) {
+fn rescan_in_jellyfin(dir: &Path, server: (&str, &str)) {
     let print = |line: String| println!("  {line}");
     let dirs = [dir.to_path_buf()];
-    if let Err(err) = sync_jellyfin(
-        JellyfinAction::Refresh,
-        &dirs,
-        false,
-        server,
-        state_dir,
-        print,
-    ) {
+    if let Err(err) = sync_jellyfin(JellyfinAction::Refresh, &dirs, false, server, print) {
         print(format!("✗ {}: Jellyfin: {err:#}", folder_label(dir)));
     }
 }
@@ -690,14 +700,9 @@ fn jellyfin_command(command: &cli::JellyfinCommand) -> Result<()> {
     let server = target.jellyfin.server().context(
         "set the Jellyfin server with --jellyfin-url and --jellyfin-api-key (or GATEFOLD_JELLYFIN_URL / GATEFOLD_JELLYFIN_API_KEY)",
     )?;
-    let (summary, errors) = sync_jellyfin(
-        action,
-        &target.dirs,
-        target.dry_run,
-        server,
-        target.state_dir.as_ref(),
-        |line| println!("{line}"),
-    )?;
+    let (summary, errors) = sync_jellyfin(action, &target.dirs, target.dry_run, server, |line| {
+        println!("{line}");
+    })?;
     println!("{summary}");
     if errors > 0 {
         anyhow::bail!("{errors} artist folder(s) could not be synced");
@@ -728,10 +733,9 @@ fn sync_jellyfin(
     dirs: &[PathBuf],
     dry_run: bool,
     (url, api_key): (&str, &str),
-    state_dir: Option<&PathBuf>,
     mut out: impl FnMut(String),
 ) -> Result<(String, u64)> {
-    let state_dir = resolve_state_dir(state_dir)?;
+    let state_dir = resolve_state_dir()?;
     let state = State::new(&state_dir)
         .with_context(|| format!("preparing state dir {}", state_dir.display()))?;
     let backups = state.backup_root().join("jellyfin");
@@ -833,9 +837,8 @@ fn run_command(command: &cli::Command) -> Result<()> {
             dir,
             kind,
             limit,
-            state_dir,
         } => {
-            let state_dir = resolve_state_dir(state_dir.as_ref())?;
+            let state_dir = resolve_state_dir()?;
             let dir = dir
                 .as_ref()
                 .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()));
@@ -861,7 +864,6 @@ fn run_command(command: &cli::Command) -> Result<()> {
             dir,
             file,
             keep,
-            state_dir,
             env_file: _,
             jellyfin,
             skip_jellyfin,
@@ -875,7 +877,7 @@ fn run_command(command: &cli::Command) -> Result<()> {
             if let Some(server) = jellyfin.server().filter(|_| !skip_jellyfin) {
                 match done {
                     restore::Done::Artist(dir) => {
-                        rescan_in_jellyfin(&dir, server, state_dir.as_ref());
+                        rescan_in_jellyfin(&dir, server);
                     }
                     restore::Done::Album(dir) => notify_album_in_jellyfin(&dir, server),
                     restore::Done::Nothing => {}
@@ -1116,7 +1118,7 @@ fn fix_case(dirs: &[PathBuf], dry_run: bool) -> Result<()> {
 fn record_file_change(kind: changes::Kind, path: &Path) {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let change = changes::for_file(kind, changes::Action::Created, &path);
-    let recorded = resolve_state_dir(None)
+    let recorded = resolve_state_dir()
         .and_then(|dir| db::Db::open_in(&dir))
         .and_then(|db| db.insert_change(None, db::now(), &change));
     if let Err(err) = recorded {
@@ -1415,21 +1417,19 @@ fn run_artist_pass(
 }
 
 /// Move archives an earlier version left next to the current files into
-/// `.gatefold-archive/`, so Jellyfin stops indexing them. Failures are logged:
+/// the artist folder's archive, so Jellyfin stops indexing them. Failures are logged:
 /// the artist's images are still processed.
 fn migrate_archives(progress: &Progress, job: &ArtistJob) {
     for dir in &job.folders {
         match writer::migrate_archives(dir) {
             Ok(0) => {}
             Ok(moved) => progress.info(format!(
-                "· {}: moved {moved} archived file(s) into {}/",
-                job.name,
-                writer::ARCHIVE_DIR
+                "· {}: moved {moved} archived file(s) into the store",
+                job.name
             )),
             Err(err) => progress.info(format!(
-                "✗ {}: moving archives into {}/: {err:#}",
-                job.name,
-                writer::ARCHIVE_DIR
+                "✗ {}: moving archives into the store: {err:#}",
+                job.name
             )),
         }
     }
@@ -3094,8 +3094,8 @@ impl Written {
 
 /// Write the avatar (and backdrop, video and logo, when there are any) into
 /// every folder of the job. `writes` is `(replace, alternatives)`. A replace
-/// moves the previous file into its archive folder (`.gatefold-archive/primary/`,
-/// `…/backdrops/`, `…/logos/`) first. A skipped file is replaced whatever the
+/// moves the previous file into its archive folder (`primary/`,
+/// `backdrops/`, `logos/` in the store) first. A skipped file is replaced whatever the
 /// mode. An image skipped in a folder is never written there, but archived; so
 /// is one a keep marker turns away, with `alternatives`.
 fn write_artist_images(
@@ -4097,7 +4097,7 @@ mod tests {
         let kept = root.join("Kept");
         fs::create_dir_all(&kept).unwrap();
         fs::write(kept.join("folder.jpg"), b"mine").unwrap();
-        fs::write(kept.join(keep::ALL), b"").unwrap();
+        crate::store::touch(&crate::keep::marker_path(&kept, keep::ALL));
         let written = write_artist_images(
             &job(&kept),
             &avatar_only(b"apple"),
@@ -4138,7 +4138,7 @@ mod tests {
         let plain = root.join("Plain");
         fs::create_dir_all(&plain).unwrap();
         fs::write(plain.join("folder.jpg"), b"mine").unwrap();
-        fs::write(plain.join(keep::ALL), b"").unwrap();
+        crate::store::touch(&crate::keep::marker_path(&plain, keep::ALL));
         let written = write_artist_images(
             &job(&plain),
             &avatar_only(b"apple"),
@@ -4155,7 +4155,7 @@ mod tests {
         let skipped = root.join("Skipped");
         fs::create_dir_all(&skipped).unwrap();
         let marker = skip::marker_name(&state::digest_bytes(b"rejected"));
-        fs::write(skipped.join(marker), b"").unwrap();
+        crate::store::touch(&crate::store::files_of(&skipped).join(marker));
         let written = write_artist_images(
             &job(&skipped),
             &avatar_only(b"rejected"),

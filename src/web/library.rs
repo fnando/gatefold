@@ -34,13 +34,21 @@ pub fn routes() -> Router<Arc<Web>> {
         .merge(super::upload::routes())
 }
 
-/// `path`, canonical, when it's inside one of the library folders.
+/// `path`, canonical, when it's inside one of the library folders, or is a
+/// file in the archive of a folder that is (the central archive lives outside
+/// the library; see [`crate::store`]).
 pub fn inside(roots: &[PathBuf], path: &str) -> Option<PathBuf> {
     let path = std::fs::canonicalize(path).ok()?;
-    roots
-        .iter()
-        .any(|root| path.starts_with(root))
-        .then_some(path)
+    let in_roots = |p: &Path| roots.iter().any(|root| p.starts_with(root));
+    if in_roots(&path) {
+        return Some(path);
+    }
+    let store_root = crate::store::get().root();
+    if !path.starts_with(store_root) || !path.is_file() {
+        return None;
+    }
+    let folder = path.ancestors().find_map(crate::store::folder_of)?;
+    in_roots(&folder).then_some(path)
 }
 
 pub(super) fn not_found(what: &str) -> Response {
@@ -191,7 +199,7 @@ async fn library_page(
                             .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
                             .count()
                     }),
-                    kept: dir.join(keep::ALL).is_file(),
+                    kept: keep::keeps_all(&dir),
                     video: ArtistImage::Video.existing(&dir).is_some(),
                 })
                 .collect();
@@ -392,7 +400,7 @@ async fn artist_page(
                 name: name_of(&dir),
                 shown_dir: super::display_path(&daemon.roots, &dir),
                 message: params.message,
-                kept: dir.join(keep::ALL).is_file(),
+                kept: keep::keeps_all(&dir),
                 images: image_cards(&dir),
                 archived: archived_rows(&dir),
                 albums: album_rows(&dir),
@@ -548,7 +556,7 @@ async fn album_page(
                 artist_link: data::artist_link(&artist.display().to_string()),
                 artist_name: name_of(&artist),
                 message: params.message,
-                kept: dir.join(keep::ALL).is_file() || dir.join(keep::COVER).is_file(),
+                kept: keep::keeps_cover(&dir),
                 covers: vec![
                     ImageCard::of(COVER, writer::existing_cover_sidecar(&dir), false)
                         .unwrap_or_else(|| ImageCard::missing(COVER)),
@@ -706,10 +714,7 @@ async fn restore_action(
     let Some(path) = inside(&web.daemon.roots, &form.path) else {
         return Ok(not_found("archived file"));
     };
-    let (Some(kind), Some(dir)) = (
-        restore::kind_of(&path),
-        restore::artist_dir_of(&path).map(Path::to_path_buf),
-    ) else {
+    let (Some(kind), Some(dir)) = (restore::kind_of(&path), restore::artist_dir_of(&path)) else {
         return Ok((StatusCode::BAD_REQUEST, "not an archived artist file").into_response());
     };
     let keep_it = form.keep.as_deref().is_some_and(|v| !v.is_empty());
@@ -803,17 +808,11 @@ async fn restore_album_action(
     let Some(path) = inside(&web.daemon.roots, &form.path) else {
         return Ok(not_found("archived file"));
     };
-    // `<album>/.gatefold-archive/<section>/<file>`
+    // `<section>/<file>` in the album folder's archive.
     let Some(dir) = path
         .parent()
         .and_then(Path::parent)
-        .filter(|archive| {
-            archive
-                .file_name()
-                .is_some_and(|n| n == writer::ARCHIVE_DIR)
-        })
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
+        .and_then(crate::store::folder_of)
     else {
         return Ok((StatusCode::BAD_REQUEST, "not an archived album file").into_response());
     };

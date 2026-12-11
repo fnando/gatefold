@@ -2,7 +2,7 @@
 //! archive) an existing image, even with `--replace-artist-images` /
 //! `--replace-cover`; a missing one is still written, as on any run. A replace
 //! run archives the artist image it would have written instead (dated, in
-//! `.gatefold-archive/`), so `gatefold restore` can bring it in. For artists
+//! the folder's archive), so `gatefold restore` can bring it in. For artists
 //! and albums whose art you picked yourself (small artists, a better scan than
 //! Apple Music or the Cover Art Archive have, …).
 //!
@@ -47,8 +47,24 @@ pub fn artist_marker(kind: ArtistImage) -> &'static str {
     }
 }
 
+/// Where folder `dir`'s marker `name` is (see [`crate::store`]).
+pub fn marker_path(dir: &Path, name: &str) -> PathBuf {
+    crate::store::files_of(dir).join(name)
+}
+
 fn has(dir: &Path, marker: &str) -> bool {
-    dir.join(marker).is_file()
+    marker_path(dir, marker).is_file()
+}
+
+/// True when folder `dir` keeps everything it governs (`.gatefold-keep`).
+pub fn keeps_all(dir: &Path) -> bool {
+    has(dir, ALL)
+}
+
+/// True when folder `dir` keeps its covers (`.gatefold-keep` or
+/// `.gatefold-cover-keep`).
+pub fn keeps_cover(dir: &Path) -> bool {
+    has(dir, ALL) || has(dir, COVER)
 }
 
 /// True when artist folder `dir` keeps its `kind` file as is.
@@ -87,9 +103,12 @@ impl Marked {
 }
 
 fn write_marker(dir: &Path, name: &str) -> Result<Marked> {
-    let marker = dir.join(name);
+    let marker = marker_path(dir, name);
     if marker.is_file() {
         return Ok(Marked::AlreadyKept(marker));
+    }
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     fs::write(&marker, b"").with_context(|| format!("writing {}", marker.display()))?;
     Ok(Marked::Created(marker))
@@ -118,7 +137,7 @@ pub fn mark_dir(dir: &Path) -> Result<Kept> {
     let marker = write_marker(dir, ALL)?;
     let mut replaced = Vec::new();
     for name in ARTIST_IMAGES.map(artist_marker).into_iter().chain([COVER]) {
-        let path = dir.join(name);
+        let path = marker_path(dir, name);
         if path.is_file() {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
             replaced.push(path);
@@ -158,7 +177,7 @@ pub fn mark_file(path: &Path) -> Result<Kept> {
 /// Take back `gatefold keep --dir <dir>`: remove the folder's
 /// `.gatefold-keep`. Returns the marker removed, `None` when there was none.
 pub fn unmark_dir(dir: &Path) -> Result<Option<PathBuf>> {
-    remove_marker(&dir.join(ALL))
+    remove_marker(&marker_path(dir, ALL))
 }
 
 /// Take back `gatefold keep --file <image>`: remove the granular marker for
@@ -169,8 +188,8 @@ pub fn unmark_file(path: &Path) -> Result<Option<PathBuf>> {
         bail!("{} is not an image gatefold writes", path.display());
     };
     let marker = match managed {
-        Managed::Cover => dir.join(COVER),
-        Managed::Artist(kind) => dir.join(artist_marker(kind)),
+        Managed::Cover => marker_path(&dir, COVER),
+        Managed::Artist(kind) => marker_path(&dir, artist_marker(kind)),
     };
     remove_marker(&marker)
 }
@@ -212,19 +231,19 @@ mod tests {
         assert!(file_is_kept(&logo) && file_is_kept(&video));
         assert_eq!(
             unmark_file(&logo).unwrap(),
-            Some(dir.join(".gatefold-logo-keep"))
+            Some(marker_path(&dir, ".gatefold-logo-keep"))
         );
         assert_eq!(unmark_file(&logo).unwrap(), None);
         assert!(!file_is_kept(&logo));
         // The video's marker lives in the artist folder, not in backdrops/.
         assert_eq!(
             unmark_file(&video).unwrap(),
-            Some(dir.join(".gatefold-video-keep"))
+            Some(marker_path(&dir, ".gatefold-video-keep"))
         );
 
         mark_dir(&dir).unwrap();
         assert!(file_is_kept(&logo));
-        assert_eq!(unmark_dir(&dir).unwrap(), Some(dir.join(ALL)));
+        assert_eq!(unmark_dir(&dir).unwrap(), Some(marker_path(&dir, ALL)));
         assert_eq!(unmark_dir(&dir).unwrap(), None);
         assert!(!file_is_kept(&logo));
         fs::remove_dir_all(&dir).unwrap();
@@ -253,7 +272,7 @@ mod tests {
     #[test]
     fn keep_in_the_artist_folder_keeps_everything_below() {
         let (root, artist, album) = tree("all");
-        fs::write(artist.join(ALL), b"").unwrap();
+        crate::store::touch(&marker_path(&artist, ALL));
         assert!(all_artist_images(&artist));
         assert!(cover(&album, &root));
         fs::remove_dir_all(&root).unwrap();
@@ -262,7 +281,7 @@ mod tests {
     #[test]
     fn granular_markers_keep_one_kind() {
         let (root, artist, album) = tree("granular");
-        fs::write(artist.join(".gatefold-primary-keep"), b"").unwrap();
+        crate::store::touch(&marker_path(&artist, ".gatefold-primary-keep"));
         assert!(artist_image(&artist, ArtistImage::Avatar));
         assert!(!artist_image(&artist, ArtistImage::Backdrop));
         assert!(!artist_image(&artist, ArtistImage::Video));
@@ -279,13 +298,13 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
 
         // In one album folder: only that album.
-        fs::write(album.join(COVER), b"").unwrap();
+        crate::store::touch(&marker_path(&album, COVER));
         assert!(cover(&album, &root));
         assert!(!cover(&other, &root));
         assert!(!all_artist_images(&artist));
 
         // In the artist folder: every album, but not the artist images.
-        fs::write(artist.join(COVER), b"").unwrap();
+        crate::store::touch(&marker_path(&artist, COVER));
         assert!(cover(&other, &root));
         assert!(!artist_image(&artist, ArtistImage::Avatar));
         fs::remove_dir_all(&root).unwrap();
@@ -303,38 +322,38 @@ mod tests {
         let kept = mark_file(&artist.join("folder.jpg")).unwrap();
         assert_eq!(
             kept.marker,
-            Marked::Created(artist.join(".gatefold-primary-keep"))
+            Marked::Created(marker_path(&artist, ".gatefold-primary-keep"))
         );
         assert_eq!(kept.unskipped, None);
         assert!(artist_image(&artist, ArtistImage::Avatar));
         assert!(!artist_image(&artist, ArtistImage::Backdrop));
         assert_eq!(
             mark_file(&artist.join("folder.jpg")).unwrap().marker,
-            Marked::AlreadyKept(artist.join(".gatefold-primary-keep"))
+            Marked::AlreadyKept(marker_path(&artist, ".gatefold-primary-keep"))
         );
 
         mark_file(&artist.join("backdrops/backdrop.mp4")).unwrap();
-        assert!(artist.join(".gatefold-video-keep").is_file());
+        assert!(marker_path(&artist, ".gatefold-video-keep").is_file());
 
         // Keeping a skipped cover takes the skip back.
         skip::mark(&album.join("cover.jpg")).unwrap();
         let kept = mark_file(&album.join("cover.jpg")).unwrap();
-        assert_eq!(kept.marker, Marked::Created(album.join(COVER)));
+        assert_eq!(kept.marker, Marked::Created(marker_path(&album, COVER)));
         assert!(kept.unskipped.is_some());
         assert!(!skip::cover(&album));
         assert!(cover(&album, &root));
 
         // A folder keeps everything it governs, replacing its granular markers.
         let kept = mark_dir(&artist).unwrap();
-        assert_eq!(kept.marker, Marked::Created(artist.join(ALL)));
+        assert_eq!(kept.marker, Marked::Created(marker_path(&artist, ALL)));
         assert_eq!(
             kept.replaced,
             [
-                artist.join(".gatefold-primary-keep"),
-                artist.join(".gatefold-video-keep")
+                marker_path(&artist, ".gatefold-primary-keep"),
+                marker_path(&artist, ".gatefold-video-keep")
             ]
         );
-        assert!(!artist.join(".gatefold-primary-keep").exists());
+        assert!(!marker_path(&artist, ".gatefold-primary-keep").exists());
         assert!(all_artist_images(&artist));
         assert!(cover(&album, &root), "the album's own marker stays");
 
@@ -352,7 +371,7 @@ mod tests {
     #[test]
     fn markers_above_the_root_are_ignored() {
         let (root, artist, album) = tree("root");
-        fs::write(root.join(ALL), b"").unwrap();
+        crate::store::touch(&marker_path(&root, ALL));
         // Scanning from the artist folder: the marker in its parent doesn't count.
         assert!(!cover(&album, &artist));
         fs::remove_dir_all(&root).unwrap();

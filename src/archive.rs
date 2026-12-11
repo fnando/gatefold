@@ -1,6 +1,6 @@
 //! `gatefold archive --file <file>`: move an artist file (`folder.jpg`,
 //! `backdrop.jpg`, `backdrops/backdrop.mp4`, `logo.png`) or an album cover
-//! (`cover.*`, `cover.mp4`) into its folder's hidden `.gatefold-archive/`, dated,
+//! (`cover.*`, `cover.mp4`) into its folder's archive (see [`crate::store`]), dated,
 //! as a replace run would. The file is skipped first (`gatefold skip`), so later
 //! runs don't write the same contents back but take a different image as soon
 //! as one is available. `gatefold restore` brings it back.
@@ -33,7 +33,7 @@ pub fn skip_and_archive(
 }
 
 /// Skip `current`, a cover of album folder `dir`, then move it into the
-/// folder's `.gatefold-archive/covers/`. The tracks keep their embedded cover
+/// folder's archive (`covers/`). The tracks keep their embedded cover
 /// until the next run replaces it. Returns where it went, relative to `dir`.
 pub fn skip_and_archive_cover(dir: &Path, current: &Path, revisions: &Revisions) -> Result<String> {
     skip_and_archive_into(&writer::covers_archive_dir(dir), dir, current, revisions)
@@ -111,7 +111,6 @@ pub fn run(files: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::ARCHIVE_DIR;
     use std::fs;
 
     fn artist(name: &str) -> PathBuf {
@@ -131,7 +130,10 @@ mod tests {
         fs::write(dir.join("cover.jpg"), b"\xff\xd8\xffscan").unwrap();
 
         let moved = file(&dir.join("cover.jpg"), &revisions).unwrap();
-        let archived = format!("{ARCHIVE_DIR}/covers/cover-{date}.jpg");
+        let archived = crate::store::archive_of(&dir)
+            .join(format!("covers/cover-{date}.jpg"))
+            .display()
+            .to_string();
         assert_eq!(
             moved,
             Moved {
@@ -164,7 +166,10 @@ mod tests {
         fs::write(dir.join("backdrop.jpg"), b"wide").unwrap();
 
         let moved = file(&dir.join("backdrop.jpg"), &revisions).unwrap();
-        let archived = format!("{ARCHIVE_DIR}/backdrops/backdrop-{date}.jpg");
+        let archived = crate::store::archive_of(&dir)
+            .join(format!("backdrops/backdrop-{date}.jpg"))
+            .display()
+            .to_string();
         assert_eq!(
             moved,
             Moved {
@@ -173,7 +178,7 @@ mod tests {
             }
         );
         assert!(!dir.join("backdrop.jpg").exists());
-        assert!(!dir.join("backdrop.jpg.sha256").exists());
+        assert!(!crate::store::digest_of(&dir.join("backdrop.jpg")).exists());
         assert_eq!(fs::read(dir.join(&archived)).unwrap(), b"wide");
         assert!(
             skip::rejects(&dir, b"wide"),
@@ -190,9 +195,12 @@ mod tests {
         fs::write(&video, b"loop").unwrap();
         let first = file(&video, &revisions).unwrap();
         assert!(
-            first
-                .archived
-                .starts_with(&format!("{ARCHIVE_DIR}/backdrops/backdrop-"))
+            first.archived.starts_with(
+                &crate::store::archive_of(&dir)
+                    .join("backdrops/backdrop-")
+                    .display()
+                    .to_string()
+            )
         );
         assert!(skip::rejects(&dir.join("backdrops"), b"loop"));
 

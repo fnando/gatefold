@@ -754,7 +754,7 @@ fn backdrop_first(
 pub struct Pulled {
     /// Files written into the artist folder.
     pub wrote: Vec<String>,
-    /// Images saved into `.gatefold-archive/`, as the folder had that file.
+    /// Images saved into the archive, as the folder had that file.
     pub archived: usize,
     /// Images the folder or its archive already held.
     pub already: usize,
@@ -1437,7 +1437,7 @@ mod tests {
     const WEBP: &[u8] = b"RIFF\0\0\0\0WEBPVP8 ";
 
     fn archived(dir: &Path, sub: &str) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir.join(".gatefold-archive").join(sub))
+        let mut names: Vec<String> = fs::read_dir(crate::store::archive_of(dir).join(sub))
             .map_or_default(|entries| {
                 entries
                     .filter_map(Result::ok)
@@ -1473,7 +1473,7 @@ mod tests {
         assert_eq!(pulled.wrote, vec!["backdrop.jpg".to_string()]);
         assert_eq!((pulled.archived, pulled.unsupported), (2, 1));
         assert_eq!(fs::read(dir.path().join("backdrop.jpg")).unwrap(), JPEG_A);
-        assert!(dir.path().join("backdrop.jpg.sha256").is_file());
+        assert!(crate::store::digest_of(&dir.path().join("backdrop.jpg")).is_file());
         assert_eq!(fs::read(dir.path().join("logo.png")).unwrap(), b"x");
         let date = revisions.date();
         assert_eq!(
@@ -1518,7 +1518,7 @@ mod tests {
     fn archives_what_a_skip_marker_turns_away() {
         let dir = folder(&[]);
         let marker = format!(".gatefold-{}-skip", digest_bytes(JPEG_A));
-        fs::write(dir.path().join(marker), b"").unwrap();
+        crate::store::touch(&crate::store::files_of(dir.path()).join(marker));
         let fake = Fake::with(&[(Kind::Primary, &meta("folder.jpg"), JPEG_A)], &[]);
         let pulled = pull(
             &fake,

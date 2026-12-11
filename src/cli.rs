@@ -1,16 +1,11 @@
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// Scan a folder of music files and backfill lyrics, cover art, and artist images.
 #[derive(Debug, Clone, Parser)]
-#[command(
-    name = "gatefold",
-    version,
-    about,
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
-)]
+#[command(name = "gatefold", version, about, subcommand_negates_reqs = true)]
 #[allow(clippy::struct_excessive_bools)] // CLI flags are naturally independent bools
 pub struct Cli {
     #[command(subcommand)]
@@ -25,12 +20,6 @@ pub struct Cli {
     /// `library` folder, else the current directory).
     #[arg(long, value_parser = crate::paths::parse, value_name = "DIR", default_value = ".")]
     pub dir: PathBuf,
-
-    /// Base directory for cached API responses (`lrc/`, `artist/`, `release/`),
-    /// downloaded images (`art/`), and metadata (`metadata/`). Defaults to
-    /// `$XDG_DATA_HOME/gatefold` (or `~/.local/share/gatefold`).
-    #[arg(long, value_name = "DIR")]
-    pub state_dir: Option<PathBuf>,
 
     /// Secret `Lrclib-Api-Key` header (server-side model). Pair with --app-id.
     /// Prefer --env-file on shared hosts: a flag value is visible in `ps`.
@@ -111,8 +100,8 @@ pub struct Cli {
 
     /// Replace an artist folder's `folder.jpg` / `backdrop.jpg` / motion backdrop /
     /// `logo.png` when the artist's image has changed since it was written. The
-    /// previous files are kept, dated, in the artist folder's hidden
-    /// `.gatefold-archive/`. Images you keep (`gatefold keep`) stay, but Apple's
+    /// previous files are kept, dated, in the artist folder's
+    /// archive. Images you keep (`gatefold keep`) stay, but Apple's
     /// differing ones are archived there too, for `gatefold restore`.
     #[arg(long, conflicts_with_all = ["skip_artist_images", "lyrics_only", "cover_only"])]
     pub replace_artist_images: bool,
@@ -237,7 +226,7 @@ impl JellyfinArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Reject an image you don't want, but stay open to a different one: writes a
-    /// `.gatefold-<sha256>-skip` marker next to it. Later runs replace the image as
+    /// `.gatefold-<sha256>-skip` marker for it. Later runs replace the image as
     /// soon as another one is available and never write these exact contents
     /// again. Delete the marker to undo.
     Skip {
@@ -280,7 +269,7 @@ pub enum Command {
         #[arg(long)]
         undo: bool,
     },
-    /// Move an artist file or album cover into its folder's `.gatefold-archive/`,
+    /// Move an artist file or album cover into its folder's archive,
     /// dated, as a replace run would. The file is skipped first (see `skip`), so
     /// later runs write a different image once one is available, never this
     /// one. `restore` brings it back.
@@ -293,7 +282,7 @@ pub enum Command {
     },
     /// Shrink the images and motion backdrops already in a library, as gatefold
     /// does with everything it downloads: artist files and their
-    /// `.gatefold-archive/`, album covers (`cover.*`) and the front covers
+    /// archive, album covers (`cover.*`) and the front covers
     /// embedded in tracks. Images are optimized losslessly (pixels never change;
     /// JPEGs keep their Exif and colour profile); motion backdrops still as Apple
     /// served them get the 1080p x264 re-encode (needs ffmpeg with libx264; HDR
@@ -329,7 +318,7 @@ pub enum Command {
     /// disk that minds case) expect: `01. song.lrc` for `01. Song.flac`,
     /// `Cover.JPG`. Of several spellings side by side, the best is kept under
     /// the expected name (synced lyrics over plain) and the others are moved
-    /// into the folder's `.gatefold-archive/`.
+    /// into the folder's archive.
     FixCase {
         /// Folders to walk (a whole library, an artist, an album). Repeat for
         /// several.
@@ -365,10 +354,6 @@ pub enum Command {
         /// How many to show.
         #[arg(long, default_value_t = 50, value_name = "N")]
         limit: usize,
-
-        /// Base directory for gatefold's state (see the main command).
-        #[arg(long, value_name = "DIR")]
-        state_dir: Option<PathBuf>,
     },
     /// Print an album folder's tracks, one per line, as `<track>. <title>
     /// <duration>`, read from the tags of the audio files directly in it.
@@ -379,10 +364,10 @@ pub enum Command {
         dir: PathBuf,
     },
     /// Bring back an artist file or album cover from its folder's
-    /// `.gatefold-archive/`. The file it replaces is skipped (see `skip`) and
+    /// archive. The file it replaces is skipped (see `skip`) and
     /// archived. With the Jellyfin server set, Jellyfin is told to show it.
     Restore {
-        /// Artist or album folder: list what's in its `.gatefold-archive/` and ask
+        /// Artist or album folder: list what's in its archive and ask
         /// which one to restore.
         #[arg(
             long,
@@ -393,7 +378,7 @@ pub enum Command {
         )]
         dir: Option<PathBuf>,
 
-        /// A file in an artist or album folder's `.gatefold-archive/`, restored
+        /// A file in an artist or album folder's archive, restored
         /// without asking. A cover is embedded in the album's tracks again too.
         #[arg(long, value_parser = crate::paths::parse, value_name = "FILE")]
         file: Option<PathBuf>,
@@ -402,11 +387,6 @@ pub enum Command {
         /// / `--replace-cover` never replace it.
         #[arg(long)]
         keep: bool,
-
-        /// Base directory for gatefold's state (see the main command), where
-        /// Jellyfin backups go.
-        #[arg(long, value_name = "DIR")]
-        state_dir: Option<PathBuf>,
 
         /// Load `GATEFOLD_JELLYFIN_URL` / `GATEFOLD_JELLYFIN_API_KEY` from a
         /// `KEY=VALUE` env file (see the main command).
@@ -439,7 +419,7 @@ pub enum JellyfinCommand {
     Push(JellyfinTarget),
     /// Copy the artist images only Jellyfin has (from its metadata providers
     /// or uploads) into the artist folders: written when the folder has none
-    /// of that kind, otherwise archived, dated, in `.gatefold-archive/` for
+    /// of that kind, otherwise archived, dated, in the archive for
     /// `gatefold restore`. Existing files are never replaced, and Jellyfin
     /// isn't changed: run `push` next so it shows the folders' files. JPEG and
     /// PNG only; other formats stay in Jellyfin.
@@ -463,10 +443,6 @@ pub struct JellyfinTarget {
     /// Report what would change without changing anything.
     #[arg(long)]
     pub dry_run: bool,
-
-    /// Base directory for gatefold's state (see the main command).
-    #[arg(long, value_name = "DIR")]
-    pub state_dir: Option<PathBuf>,
 
     /// Load `GATEFOLD_JELLYFIN_URL` / `GATEFOLD_JELLYFIN_API_KEY` from a
     /// `KEY=VALUE` env file (see the main command).
@@ -549,9 +525,42 @@ impl Cli {
     }
 }
 
+/// Reject the main command's own flags given with a subcommand
+/// (`gatefold --dry-run skip …`): they only apply to a run, so they'd be
+/// silently ignored. Global flags (`--config`) go anywhere. clap's
+/// `args_conflicts_with_subcommands` would do this, but it rejects global
+/// flags before a subcommand too.
+pub fn reject_run_flags(matches: &ArgMatches) -> Result<(), clap::Error> {
+    let Some((name, _)) = matches.subcommand() else {
+        return Ok(());
+    };
+    let mut command = Cli::command();
+    let given = command
+        .get_arguments()
+        .filter(|arg| !arg.is_global_set())
+        .find(|arg| {
+            matches!(
+                matches.value_source(arg.get_id().as_str()),
+                Some(ValueSource::CommandLine)
+            )
+        })
+        .map(|arg| {
+            arg.get_long()
+                .map_or_else(|| arg.get_id().to_string(), |long| format!("--{long}"))
+        });
+    match given {
+        Some(flag) => Err(command.error(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!("{flag} applies to a run, not to `gatefold {name}`"),
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::FromArgMatches;
 
     #[test]
     fn parses_units() {
@@ -581,7 +590,7 @@ mod tests {
 
     #[test]
     fn refresh_window_requires_replace() {
-        let base = ["gatefold", "--state-dir", "/tmp/s"];
+        let base = ["gatefold"];
         assert!(
             Cli::try_parse_from(base.iter().chain(["--artist-refresh-after", "30d"].iter()))
                 .is_err()
@@ -659,13 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn state_dir_is_optional_for_a_run() {
-        let cli = Cli::try_parse_from(["gatefold", "--dir", "/music"]).unwrap();
-        assert!(cli.state_dir.is_none());
-    }
-
-    #[test]
-    fn skip_needs_no_state_dir() {
+    fn skip_takes_several_files() {
         let cli = Cli::try_parse_from([
             "gatefold",
             "skip",
@@ -800,7 +803,7 @@ mod tests {
         assert!(
             parse(&[
                 "--file",
-                "Kemuri/.gatefold-archive/primary/folder-2026-01-31.jpg"
+                "Kemuri/@gatefold/archive/primary/folder-2026-01-31.jpg"
             ])
             .is_ok()
         );
@@ -847,16 +850,67 @@ mod tests {
 
     #[test]
     fn a_run_scans_dir() {
-        let cli =
-            Cli::try_parse_from(["gatefold", "--dir", "/music", "--state-dir", "/tmp/s"]).unwrap();
+        let cli = Cli::try_parse_from(["gatefold", "--dir", "/music"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.dir, PathBuf::from("/music"));
-        let cli = Cli::try_parse_from(["gatefold", "--state-dir", "/tmp/s"]).unwrap();
+        let cli = Cli::try_parse_from(["gatefold"]).unwrap();
         assert_eq!(cli.dir, PathBuf::from("."));
         assert!(
-            Cli::try_parse_from(["gatefold", "/music", "--state-dir", "/tmp/s"]).is_err(),
+            Cli::try_parse_from(["gatefold", "/music"]).is_err(),
             "no positional folder"
         );
+    }
+
+    /// Parse as `main` does, run flags with a subcommand rejected.
+    fn parse_checked(args: &[&str]) -> Result<Cli, clap::Error> {
+        let matches = Cli::command()
+            .try_get_matches_from(std::iter::once("gatefold").chain(args.iter().copied()))?;
+        reject_run_flags(&matches)?;
+        Cli::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn config_goes_before_or_after_any_command() {
+        let commands: [&[&str]; 9] = [
+            &[],
+            &["skip", "--file", "a/folder.jpg"],
+            &["keep", "--dir", "a"],
+            &["archive", "--file", "a/cover.jpg"],
+            &["restore", "--dir", "a"],
+            &["changes"],
+            &["config", "path"],
+            &["jellyfin", "push", "--dir", "a"],
+            &["run"],
+        ];
+        for command in commands {
+            let before: Vec<&str> = ["--config", "c.toml"]
+                .iter()
+                .chain(command)
+                .copied()
+                .collect();
+            let after: Vec<&str> = command
+                .iter()
+                .chain(&["--config", "c.toml"])
+                .copied()
+                .collect();
+            for args in [before, after] {
+                let cli = parse_checked(&args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+                assert_eq!(cli.config, Some(PathBuf::from("c.toml")), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn run_flags_are_rejected_with_a_command() {
+        for args in [
+            &["--dry-run", "skip", "--file", "a/folder.jpg"][..],
+            &["--dir", "/music", "changes"],
+            &["--delay-ms", "10", "run"],
+        ] {
+            let err = parse_checked(args).unwrap_err().to_string();
+            assert!(err.contains("applies to a run"), "{args:?}: {err}");
+        }
+        assert!(parse_checked(&["--dry-run", "--dir", "/music"]).is_ok());
     }
 }
 

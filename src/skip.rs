@@ -1,5 +1,6 @@
 //! Rejected images. `gatefold skip <image>` drops an empty
-//! `.gatefold-<sha256>-skip` marker next to the image, naming its contents:
+//! `.gatefold-<sha256>-skip` marker for the image (in its folder's store, see
+//! [`crate::store`]), naming its contents:
 //!
 //! - an existing file with those contents counts as missing, so the next run
 //!   replaces it with a different image as soon as one is available (the old one
@@ -24,6 +25,12 @@ const SUFFIX: &str = "-skip";
 /// Album cover sidecars `gatefold skip` accepts (what `--replace-cover` replaces).
 const COVER_NAMES: &[&str] = &["cover.jpg", "cover.jpeg", "cover.png"];
 
+/// Where folder `dir`'s skip marker for this SHA-256 hex digest is (see
+/// [`crate::store`]).
+pub fn marker_path(dir: &Path, digest: &str) -> PathBuf {
+    crate::store::files_of(dir).join(marker_name(digest))
+}
+
 /// The marker rejecting contents with this SHA-256 hex digest.
 pub fn marker_name(digest: &str) -> String {
     format!("{PREFIX}{digest}{SUFFIX}")
@@ -31,7 +38,7 @@ pub fn marker_name(digest: &str) -> String {
 
 /// True when `dir` holds any skip marker (so hashing is worth it).
 fn has_markers(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(crate::store::files_of(dir)) else {
         return false;
     };
     entries.flatten().any(|entry| {
@@ -46,7 +53,7 @@ fn has_markers(dir: &Path) -> bool {
 
 /// True when `dir` rejects an image with these bytes.
 pub fn rejects(dir: &Path, data: &[u8]) -> bool {
-    has_markers(dir) && dir.join(marker_name(&digest_bytes(data))).is_file()
+    has_markers(dir) && marker_path(dir, &digest_bytes(data)).is_file()
 }
 
 /// True when `dir` rejects this image, as cached (optimized) or as downloaded
@@ -58,10 +65,10 @@ pub fn rejects_art(dir: &Path, art: &CachedArt) -> bool {
             || art
                 .original
                 .as_deref()
-                .is_some_and(|digest| dir.join(marker_name(digest)).is_file()))
+                .is_some_and(|digest| marker_path(dir, digest).is_file()))
 }
 
-/// True when the existing `file` is rejected by a marker next to it.
+/// True when the existing `file` is rejected by a marker for its folder.
 pub fn rejected(file: &Path) -> bool {
     let Some(dir) = file.parent() else {
         return false;
@@ -96,11 +103,11 @@ pub fn artist_image(dir: &Path, kind: ArtistImage) -> bool {
 /// Carry a skip over to new contents of the same image: the marker in `dir`
 /// naming `old` (a digest) now names `new`. True when there was one.
 pub fn rename(dir: &Path, old: &str, new: &str) -> Result<bool> {
-    let from = dir.join(marker_name(old));
+    let from = marker_path(dir, old);
     if !from.is_file() {
         return Ok(false);
     }
-    let to = dir.join(marker_name(new));
+    let to = marker_path(dir, new);
     fs::rename(&from, &to)
         .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
     Ok(true)
@@ -114,7 +121,7 @@ pub enum Marked {
 }
 
 /// Reject the contents of `image` (an album cover or artist file gatefold
-/// manages) by writing a marker next to it. The image itself is left in place
+/// manages) by writing a marker for its folder. The image itself is left in place
 /// until a run finds something to replace it with.
 pub fn mark(image: &Path) -> Result<Marked> {
     crate::paths::require_file(image, Some("use --dir to skip every image in a folder"))?;
@@ -127,9 +134,12 @@ pub fn mark(image: &Path) -> Result<Marked> {
     }
     let bytes = fs::read(image).with_context(|| format!("reading {}", image.display()))?;
     let dir = image.parent().unwrap_or_else(|| Path::new("."));
-    let marker = dir.join(marker_name(&digest_bytes(&bytes)));
+    let marker = marker_path(dir, &digest_bytes(&bytes));
     if marker.is_file() {
         return Ok(Marked::AlreadySkipped(marker));
+    }
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     fs::write(&marker, b"").with_context(|| format!("writing {}", marker.display()))?;
     Ok(Marked::Created(marker))
@@ -203,12 +213,12 @@ pub fn managed_in(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Take back a skip of `image`'s contents: remove the marker next to it, if
+/// Take back a skip of `image`'s contents: remove its folder's marker, if
 /// any. Returns the removed marker.
 pub fn unmark(image: &Path) -> Result<Option<PathBuf>> {
     let bytes = fs::read(image).with_context(|| format!("reading {}", image.display()))?;
     let dir = image.parent().unwrap_or_else(|| Path::new("."));
-    let marker = dir.join(marker_name(&digest_bytes(&bytes)));
+    let marker = marker_path(dir, &digest_bytes(&bytes));
     if !marker.is_file() {
         return Ok(None);
     }
@@ -242,7 +252,7 @@ mod tests {
         let dir = dir("mark");
         let photo = dir.join("folder.jpg");
         fs::write(&photo, b"photo").unwrap();
-        let marker = dir.join(marker_name(&digest_bytes(b"photo")));
+        let marker = marker_path(&dir, &digest_bytes(b"photo"));
         assert_eq!(mark(&photo).unwrap(), Marked::Created(marker.clone()));
         assert_eq!(mark(&photo).unwrap(), Marked::AlreadySkipped(marker));
         assert!(
@@ -316,12 +326,9 @@ mod tests {
         fs::write(dir.join("folder.jpg"), b"photo").unwrap();
         assert_eq!(unmark(&dir.join("folder.jpg")).unwrap(), None);
         mark(&dir.join("folder.jpg")).unwrap();
-        fs::write(dir.join(marker_name(&digest_bytes(b"other"))), b"").unwrap();
+        crate::store::touch(&marker_path(&dir, &digest_bytes(b"other")));
         let removed = unmark(&dir.join("folder.jpg")).unwrap();
-        assert_eq!(
-            removed,
-            Some(dir.join(marker_name(&digest_bytes(b"photo"))))
-        );
+        assert_eq!(removed, Some(marker_path(&dir, &digest_bytes(b"photo"))));
         assert!(!rejects(&dir, b"photo"));
         assert!(rejects(&dir, b"other"));
         fs::remove_dir_all(&dir).unwrap();

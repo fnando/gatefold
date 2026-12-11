@@ -1,7 +1,7 @@
 //! `gatefold optimize --dir <folder>`: shrink the images and motion backdrops
 //! already in a library, as new downloads are. Walks each folder for the files
 //! gatefold manages: artist files (`folder.*`, `backdrop.*`, `logo.*`,
-//! `backdrops/backdrop.mp4`) and their `.gatefold-archive/`, album covers
+//! `backdrops/backdrop.mp4`) and their archives, album covers
 //! (`cover.*`) and the front covers embedded in tracks.
 //!
 //! - Images are optimized losslessly (see `lossless`): pixels never change.
@@ -18,7 +18,7 @@ use crate::revision;
 use crate::skip::{self, Managed};
 use crate::state::digest_bytes;
 use crate::video::{self, Existing};
-use crate::writer::{self, ARCHIVE_DIR, ArtistImage};
+use crate::writer::{self, ArtistImage};
 use crate::{keep, lossless, scanner};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -120,7 +120,18 @@ pub fn run(dirs: &[PathBuf], options: &Options) -> Result<()> {
     let mut run = Run::default();
     for root in dirs {
         crate::paths::require_dir(root, None)?;
-        let walk = WalkDir::new(root).sort_by_file_name().into_iter();
+        // The store keeps the folders' archives outside the library: the part
+        // mirroring `root` is optimized after it.
+        let mut walks = vec![root.clone()];
+        // `<store>/<root>/@gatefold` → `<store>/<root>`, which holds the
+        // archives of `root` and every folder below it.
+        let files = crate::store::files_of(root);
+        if let Some(mirror) = files.parent().filter(|m| m.is_dir()) {
+            walks.push(mirror.to_path_buf());
+        }
+        let walk = walks
+            .iter()
+            .flat_map(|dir| WalkDir::new(dir).sort_by_file_name().into_iter());
         for entry in walk {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -163,15 +174,14 @@ fn target(path: &Path, root: &Path) -> Option<Target> {
     if !video && !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
-    // `<artist>/.gatefold-archive/<primary|backdrops|logos>/<file>`. A skipped
-    // motion backdrop's marker is in `<artist>/backdrops/`, next to it.
-    let section = parent.parent()?;
-    if section.file_name().is_some_and(|n| n == ARCHIVE_DIR) {
-        let artist = section.parent()?;
+    // `<section>/<file>` in a folder's archive (`<primary|backdrops|logos>` for
+    // an artist). A skipped motion backdrop's marker is in `<artist>/backdrops/`,
+    // next to it.
+    if let Some(artist) = crate::store::folder_of(parent.parent()?) {
         let marker_dir = if video {
-            ArtistImage::Video.target_dir(artist)
+            ArtistImage::Video.target_dir(&artist)
         } else {
-            artist.to_path_buf()
+            artist
         };
         return Some(Target::Archived { video, marker_dir });
     }
@@ -392,7 +402,7 @@ mod tests {
         let album = artist.join("2001 - Album");
         fs::create_dir_all(&album).unwrap();
         fs::write(album.join("01 - Song.flac"), b"").unwrap();
-        fs::write(album.join(keep::COVER), b"").unwrap();
+        crate::store::touch(&crate::keep::marker_path(&album, keep::COVER));
 
         assert_eq!(
             target(&artist.join("folder.jpg"), &root),
@@ -417,11 +427,12 @@ mod tests {
         let archived = ArtistImage::Avatar
             .archive_dir(&artist)
             .join("folder-2026-01-01.jpg");
+        // Read back from the store: the folder with its symlinks resolved.
         assert_eq!(
             target(&archived, &root),
             Some(Target::Archived {
                 video: false,
-                marker_dir: artist.clone()
+                marker_dir: fs::canonicalize(&artist).unwrap()
             })
         );
         let backdrops = artist.join("backdrops");
@@ -440,7 +451,7 @@ mod tests {
             target(&archived_video, &root),
             Some(Target::Archived {
                 video: true,
-                marker_dir: backdrops.clone()
+                marker_dir: fs::canonicalize(&artist).unwrap().join("backdrops")
             })
         );
         // Only `backdrops/` holds motion backdrops; tracks are tracks.
@@ -468,7 +479,10 @@ mod tests {
         // A kept backdrop is never touched.
         let backdrop = artist.join("backdrop.jpg");
         fs::write(&backdrop, &jpeg).unwrap();
-        fs::write(artist.join(keep::artist_marker(ArtistImage::Backdrop)), b"").unwrap();
+        crate::store::touch(&crate::keep::marker_path(
+            &artist,
+            keep::artist_marker(ArtistImage::Backdrop),
+        ));
 
         let dry = Options {
             dry_run: true,
@@ -487,11 +501,7 @@ mod tests {
         assert!(fs::read(artist.join("logo.png")).unwrap().len() < png.len());
         assert_eq!(fs::read(&backdrop).unwrap(), jpeg, "kept");
         assert!(skip::rejected(&avatar), "still skipped");
-        assert!(
-            !artist
-                .join(skip::marker_name(&digest_bytes(&jpeg)))
-                .exists()
-        );
+        assert!(!crate::skip::marker_path(&artist, &digest_bytes(&jpeg)).exists());
         assert_eq!(
             revision::file_digest(&avatar).unwrap(),
             digest_bytes(&optimized)

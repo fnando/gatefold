@@ -1,11 +1,11 @@
 //! `gatefold restore`: bring back an artist file from the artist folder's
-//! `.gatefold-archive/`. The file it replaces is skipped (`gatefold skip`) and
+//! archive. The file it replaces is skipped (`gatefold skip`) and
 //! archived, so later runs neither keep it nor write it back; the restored
 //! image loses any skip marker of its own. `--keep` also writes its keep
 //! marker, so replace runs leave it alone.
 
 use crate::revision::{self, Revisions};
-use crate::writer::{ARCHIVE_DIR, ArtistImage};
+use crate::writer::ArtistImage;
 use crate::{album_archive, archive, scanner, writer};
 use crate::{keep, skip};
 use anyhow::{Context, Result, bail};
@@ -38,7 +38,7 @@ const SECTIONS: [(&str, &[ArtistImage]); 3] = [
 ];
 
 /// The kind of artist file an archived `path` is a version of, by its folder
-/// under `.gatefold-archive/` and its extension.
+/// in the archive and its extension.
 pub fn kind_of(path: &Path) -> Option<ArtistImage> {
     let sub = path.parent()?.file_name()?.to_str()?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -52,19 +52,22 @@ pub fn kind_of(path: &Path) -> Option<ArtistImage> {
     })
 }
 
-/// The artist folder an archived `path` belongs to:
-/// `<artist>/.gatefold-archive/<sub>/<file>`.
-pub fn artist_dir_of(path: &Path) -> Option<&Path> {
-    let archive = path.parent()?.parent()?;
-    (archive.file_name()? == ARCHIVE_DIR).then(|| archive.parent())?
+/// The artist folder an archived `path` belongs to: `<sub>/<file>` in the
+/// artist folder's archive (see [`crate::store`]).
+pub fn artist_dir_of(path: &Path) -> Option<PathBuf> {
+    crate::store::folder_of(path.parent()?.parent()?)
 }
 
 /// Every archived version in artist folder `dir`: avatars, backdrops (still,
 /// then motion) and logos, newest first within each.
 pub fn list(dir: &Path) -> Result<Vec<Entry>> {
-    let archive = dir.join(ARCHIVE_DIR);
+    let archive = crate::store::archive_of(dir);
     if !archive.is_dir() {
-        bail!("{} has no {ARCHIVE_DIR}/ folder", dir.display());
+        bail!(
+            "{} has nothing archived ({} is missing)",
+            dir.display(),
+            archive.display()
+        );
     }
     let mut entries = Vec::new();
     for (sub, kinds) in SECTIONS {
@@ -119,7 +122,7 @@ pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<Resto
     let current = target_dir.join(format!("{}{ext}", kind.stem()));
     revision::move_file(&entry.path, &current, &digest)?;
 
-    let marker = target_dir.join(skip::marker_name(&digest));
+    let marker = skip::marker_path(&target_dir, &digest);
     if marker.is_file() {
         fs::remove_file(&marker).with_context(|| format!("removing {}", marker.display()))?;
     }
@@ -159,22 +162,24 @@ pub fn run(target: &Target, keep: bool) -> Result<Done> {
         Target::File(path) => {
             crate::paths::require_file(path, Some("use --dir to choose from a folder"))?;
             if let Some(kind) = kind_of(path) {
-                let dir = artist_dir_of(path)
-                    .context(format!("{} is not inside {ARCHIVE_DIR}/", path.display()))?;
+                let dir = artist_dir_of(path).context(format!(
+                    "{} is not in an artist folder's archive",
+                    path.display()
+                ))?;
                 let entry = Entry {
                     kind,
                     path: path.to_path_buf(),
                 };
-                Found::Artist(dir.to_path_buf(), entry)
+                Found::Artist(dir, entry)
             } else if let Some(dir) = album_archive::album_dir_of(path)
-                && let Some(entry) = album_archive::entry(dir, path)
+                && let Some(entry) = album_archive::entry(&dir, path)
             {
-                Found::Album(dir.to_path_buf(), entry)
+                Found::Album(dir, entry)
             } else {
                 bail!(
                     "{} is not an archived artist file or album cover (expected \
-                     <artist>/{ARCHIVE_DIR}/<primary|backdrops|logos>/<file> or \
-                     <album>/{ARCHIVE_DIR}/covers/<file>)",
+                     <primary|backdrops|logos>/<file> in an artist folder's archive, \
+                     or <covers|case|lyrics>/<file> in an album folder's)",
                     path.display()
                 );
             }
@@ -187,7 +192,10 @@ pub fn run(target: &Target, keep: bool) -> Result<Done> {
             if scanner::dir_has_audio(path) {
                 let entries = album_archive::list(path);
                 if entries.is_empty() {
-                    println!("nothing archived in {}", path.join(ARCHIVE_DIR).display());
+                    println!(
+                        "nothing archived in {}",
+                        crate::store::archive_of(path).display()
+                    );
                     return Ok(Done::Nothing);
                 }
                 let items = album_items(path, &entries);
@@ -199,7 +207,10 @@ pub fn run(target: &Target, keep: bool) -> Result<Done> {
             } else {
                 let entries = list(path)?;
                 if entries.is_empty() {
-                    println!("nothing archived in {}", path.join(ARCHIVE_DIR).display());
+                    println!(
+                        "nothing archived in {}",
+                        crate::store::archive_of(path).display()
+                    );
                     return Ok(Done::Nothing);
                 }
                 let items = artist_items(path, &entries);
@@ -301,7 +312,7 @@ fn item(dir: &Path, group: String, path: &Path) -> MenuItem {
             .into_owned(),
         size: fs::metadata(path).map_or(0, |m| m.len()),
         skipped: revision::file_digest(path)
-            .is_ok_and(|digest| dir.join(skip::marker_name(&digest)).is_file()),
+            .is_ok_and(|digest| skip::marker_path(dir, &digest).is_file()),
     }
 }
 
@@ -423,15 +434,17 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("gatefold-restore-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join(ARCHIVE_DIR).join("primary")).unwrap();
-        fs::create_dir_all(dir.join(ARCHIVE_DIR).join("backdrops")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(crate::store::files_of(&dir));
+        fs::create_dir_all(crate::store::archive_of(&dir).join("primary")).unwrap();
+        fs::create_dir_all(crate::store::archive_of(&dir).join("backdrops")).unwrap();
         dir
     }
 
     #[test]
     fn lists_archived_versions_by_kind_newest_first() {
         let dir = artist("list");
-        let archive = dir.join(ARCHIVE_DIR);
+        let archive = crate::store::archive_of(&dir);
         for name in [
             "primary/folder-2026-01-31.jpg",
             "primary/folder-2026-03-01.jpg",
@@ -470,10 +483,10 @@ mod tests {
         let dir = artist("restore");
         let revisions = Revisions::new();
         let date = revisions.date();
-        let old = dir.join(ARCHIVE_DIR).join("primary/folder-2026-01-31.jpg");
+        let old = crate::store::archive_of(&dir).join("primary/folder-2026-01-31.jpg");
         fs::write(&old, b"old").unwrap();
         // The old photo had been skipped once: restoring it takes that back.
-        fs::write(dir.join(skip::marker_name(&digest_bytes(b"old"))), b"").unwrap();
+        crate::store::touch(&crate::skip::marker_path(&dir, &digest_bytes(b"old")));
         fs::write(dir.join("folder.jpg"), b"new").unwrap();
 
         let entry = Entry {
@@ -481,7 +494,10 @@ mod tests {
             path: old.clone(),
         };
         let restored = restore(&dir, &entry, &revisions).unwrap();
-        let archived = format!("{ARCHIVE_DIR}/primary/folder-{date}.jpg");
+        let archived = crate::store::archive_of(&dir)
+            .join(format!("primary/folder-{date}.jpg"))
+            .display()
+            .to_string();
         assert_eq!(restored.current, dir.join("folder.jpg"));
         assert_eq!(
             restored.replaced,
@@ -490,7 +506,7 @@ mod tests {
 
         assert_eq!(fs::read(dir.join("folder.jpg")).unwrap(), b"old");
         assert_eq!(
-            fs::read_to_string(dir.join("folder.jpg.sha256"))
+            fs::read_to_string(crate::store::digest_of(&dir.join("folder.jpg")))
                 .unwrap()
                 .trim(),
             digest_bytes(b"old")
@@ -503,7 +519,7 @@ mod tests {
         // Restoring what's already current is refused.
         let again = dir.join(&archived);
         fs::write(dir.join("folder.jpg"), b"new").unwrap();
-        fs::remove_file(dir.join("folder.jpg.sha256")).unwrap();
+        fs::remove_file(crate::store::digest_of(&dir.join("folder.jpg"))).unwrap();
         let entry = Entry {
             kind: ArtistImage::Avatar,
             path: again,
@@ -515,12 +531,11 @@ mod tests {
     #[test]
     fn restores_a_motion_backdrop_into_backdrops() {
         let dir = artist("video");
-        let old = dir
-            .join(ARCHIVE_DIR)
-            .join("backdrops/backdrop-2026-02-01.mp4");
+        let old = crate::store::archive_of(&dir).join("backdrops/backdrop-2026-02-01.mp4");
         fs::write(&old, b"old video").unwrap();
         assert_eq!(kind_of(&old), Some(ArtistImage::Video));
-        assert_eq!(artist_dir_of(&old), Some(dir.as_path()));
+        // Read back from the store: the folder with its symlinks resolved.
+        assert_eq!(artist_dir_of(&old), Some(fs::canonicalize(&dir).unwrap()));
 
         let entry = Entry {
             kind: ArtistImage::Video,
@@ -538,6 +553,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("gatefold-restore-album-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         let covers = writer::covers_archive_dir(&dir);
         fs::create_dir_all(&covers).unwrap();
         let old = fs::read(concat!(
@@ -593,7 +609,10 @@ mod tests {
         // one skipped and archived.
         let path = covers.join("cover-2026-01-31.jpg");
         let entry = album_archive::entry(&dir, &path).unwrap();
-        assert_eq!(album_archive::album_dir_of(&path), Some(dir.as_path()));
+        assert_eq!(
+            album_archive::album_dir_of(&path),
+            Some(fs::canonicalize(&dir).unwrap())
+        );
         let restored = restore_album(&dir, &entry, &revisions, true).unwrap();
         assert_eq!(restored, dir.join("cover.jpg"));
         assert_eq!(fs::read(&restored).unwrap(), old);
@@ -629,7 +648,7 @@ mod tests {
     #[test]
     fn choosing_reads_a_number_and_retries_on_nonsense() {
         let dir = artist("choose");
-        let archive = dir.join(ARCHIVE_DIR);
+        let archive = crate::store::archive_of(&dir);
         fs::write(archive.join("primary/folder-2026-01-31.jpg"), b"a").unwrap();
         fs::write(archive.join("backdrops/backdrop-2026-02-01.jpg"), b"b").unwrap();
         let entries = list(&dir).unwrap();

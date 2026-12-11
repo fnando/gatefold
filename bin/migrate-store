@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Move the files gatefold kept in the library into its store, where it looks
+# for them now: each folder's `.gatefold-archive/`, keep and skip markers
+# (`.gatefold-keep`, `.gatefold-*-keep`, `.gatefold-<sha256>-skip`) and image
+# digests (`folder.jpg.sha256`, …):
+#
+#   <library>/Artist/Album/.gatefold-archive/covers/…
+#     → <store>/<canonical path>/Artist/Album/@gatefold/archive/covers/…
+#   <library>/Artist/.gatefold-primary-keep
+#     → <store>/<canonical path>/Artist/@gatefold/.gatefold-primary-keep
+#
+# Folders are resolved like gatefold does (symlinks followed), then the first
+# matching --map prefix (longest first) is rewritten, so a library mounted at
+# /Volumes/Music here and /mnt/music on the server files into the same place.
+#
+# Usage:
+#   bin/migrate-store [--dry-run] [--store DIR] [--map LOCAL=CANONICAL]... LIBRARY...
+#
+# --store defaults to <state dir>/store, the state dir being
+# $XDG_DATA_HOME/gatefold (or ~/.local/share/gatefold). Files already in the
+# store under the same name are left where they are and reported.
+
+set -euo pipefail
+
+dry_run=0
+store=""
+maps=()
+libraries=()
+
+usage() {
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) dry_run=1 ;;
+    --store) store="${2:?--store needs a folder}"; shift ;;
+    --store=*) store="${1#*=}" ;;
+    --map) maps+=("${2:?--map needs LOCAL=CANONICAL}"); shift ;;
+    --map=*) maps+=("${1#*=}") ;;
+    -h | --help) usage ;;
+    -*) echo "unknown option: $1" >&2; usage 1 >&2 ;;
+    *) libraries+=("$1") ;;
+  esac
+  shift
+done
+
+[[ ${#libraries[@]} -gt 0 ]] || usage 1 >&2
+
+if [[ -z "$store" ]]; then
+  data="${XDG_DATA_HOME:-}"
+  [[ "$data" == /* ]] || data="$HOME/.local/share"
+  store="$data/gatefold/store"
+fi
+mkdir -p "$store"
+store="$(cd "$store" && pwd -P)"
+
+# A folder's path with symlinks resolved, when it exists.
+resolve() {
+  if [[ -d "$1" ]]; then (cd "$1" && pwd -P); else printf '%s\n' "${1%/}"; fi
+}
+
+# `LOCAL<TAB>CANONICAL`, longest local prefix first.
+map_table=""
+if [[ ${#maps[@]} -gt 0 ]]; then
+  for pair in "${maps[@]}"; do
+    local_prefix="${pair%%=*}"
+    canonical="${pair#*=}"
+    if [[ "$pair" != *=* || "$local_prefix" != /* || "$canonical" != /* ]]; then
+      echo "--map expects LOCAL=CANONICAL, both absolute: $pair" >&2
+      exit 1
+    fi
+    local_prefix="$(resolve "$local_prefix")"
+    depth="$(tr -cd / <<<"$local_prefix" | wc -c)"
+    map_table+="$depth"$'\t'"$local_prefix"$'\t'"${canonical%/}"$'\n'
+  done
+  map_table="$(sort -rn <<<"$map_table" | cut -f2-)"
+fi
+
+canonical_of() {
+  local path="$1" local_prefix canonical
+  while IFS=$'\t' read -r local_prefix canonical; do
+    [[ -n "$local_prefix" ]] || continue
+    if [[ "$path" == "$local_prefix" || "$path" == "$local_prefix"/* ]]; then
+      printf '%s\n' "$canonical${path#"$local_prefix"}"
+      return
+    fi
+  done <<<"$map_table"
+  printf '%s\n' "$path"
+}
+
+run() {
+  if [[ $dry_run -eq 1 ]]; then echo "  would: $*"; else "$@"; fi
+}
+
+folders=0
+files=0
+clashes=0
+
+# Move `file` to `target`, unless something is there already.
+move() {
+  local file="$1" target="$2"
+  if [[ -e "$target" ]]; then
+    echo "  ! already there, left in place: $file" >&2
+    clashes=$((clashes + 1))
+    return
+  fi
+  run mkdir -p "$(dirname "$target")"
+  run mv -n "$file" "$target"
+  files=$((files + 1))
+}
+
+# Whether `name` in folder `dir` is a file gatefold keeps for the folder.
+is_gatefold_file() {
+  local dir="$1" name="$2"
+  case "$name" in
+    .gatefold-keep | .gatefold-*-keep | .gatefold-*-skip) return 0 ;;
+    # A digest, when the file it's the digest of is there.
+    *.sha256) [[ -f "$dir/${name%.sha256}" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+for library in "${libraries[@]}"; do
+  [[ -d "$library" ]] || { echo "not a folder: $library" >&2; exit 1; }
+  while IFS= read -r -d '' dir; do
+    resolved="$(resolve "$dir")"
+    dest="$store$(canonical_of "$resolved")/@gatefold"
+    moved_here=0
+    for path in "$dir"/.gatefold-* "$dir"/*.sha256; do
+      [[ -f "$path" ]] || continue
+      name="$(basename "$path")"
+      is_gatefold_file "$dir" "$name" || continue
+      [[ $moved_here -eq 1 ]] || echo "$dir → $dest"
+      moved_here=1
+      move "$path" "$dest/$name"
+    done
+    old="$dir/.gatefold-archive"
+    if [[ -d "$old" ]]; then
+      [[ $moved_here -eq 1 ]] || echo "$dir → $dest"
+      moved_here=1
+      while IFS= read -r -d '' file; do
+        move "$file" "$dest/archive/${file#"$old"/}"
+      done < <(find "$old" -type f -print0)
+      # Empty section folders, then the archive folder itself.
+      [[ $dry_run -eq 1 ]] || find "$old" -depth -type d -empty -delete
+    fi
+    folders=$((folders + moved_here))
+  done < <(find "$library" -name .gatefold-archive -prune -o -type d -print0)
+done
+
+verb="moved"
+[[ $dry_run -eq 1 ]] && verb="would move"
+echo "$verb $files file(s) from $folders folder(s) into $store"
+if [[ $clashes -gt 0 ]]; then
+  echo "$clashes file(s) were already in the store and stayed put" >&2
+fi

@@ -70,11 +70,8 @@ pub fn dir_has_audio(dir: &Path) -> bool {
 
 /// Recursively collect audio files under `root`, sorted for deterministic order.
 pub fn scan(root: &Path) -> Vec<Track> {
-    // Replaced artist files live in `.gatefold-archive/`; never descend into it
-    // (archived motion backdrops are `.mp4`, like some audio).
     let mut tracks: Vec<Track> = WalkDir::new(root)
         .into_iter()
-        .filter_entry(|entry| entry.file_name() != crate::writer::ARCHIVE_DIR)
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file())
         .map(walkdir::DirEntry::into_path)

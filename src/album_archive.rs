@@ -1,4 +1,4 @@
-//! An album folder's `.gatefold-archive/`: covers and animated covers
+//! An album folder's archive (see [`crate::store`]): covers and animated covers
 //! replaced by an upload (`covers/`), duplicates `gatefold fix-case` set
 //! aside (`case/`), and `.lrc` files replaced by synced ones or an upload
 //! (`lyrics/`). [`list`] finds them; [`restore`] brings one back, archiving
@@ -8,7 +8,7 @@
 use crate::lossless::{self, Format};
 use crate::revision::{self, Revisions};
 use crate::state::CachedArt;
-use crate::writer::{self, ARCHIVE_DIR};
+use crate::writer;
 use crate::{scanner, skip};
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -74,9 +74,10 @@ fn kind_of(section: &str, path: &Path) -> Option<Kind> {
 
 /// Every archived version in album folder `dir`, newest first in each section.
 pub fn list(dir: &Path) -> Vec<Entry> {
+    let archive = crate::store::archive_of(dir);
     let mut entries = Vec::new();
     for section in SECTIONS {
-        let Ok(files) = fs::read_dir(dir.join(ARCHIVE_DIR).join(section)) else {
+        let Ok(files) = fs::read_dir(archive.join(section)) else {
             continue;
         };
         let mut found: Vec<Entry> = files
@@ -98,7 +99,10 @@ pub fn list(dir: &Path) -> Vec<Entry> {
 
 /// The archived file at `path`, when it's one of album folder `dir`'s.
 pub fn entry(dir: &Path, path: &Path) -> Option<Entry> {
-    list(dir).into_iter().find(|entry| entry.path == path)
+    let same = |a: &Path| {
+        a == path || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(path).ok() == Some(a))
+    };
+    list(dir).into_iter().find(|entry| same(&entry.path))
 }
 
 /// Bring `entry` back into album folder `dir`. What it replaces is archived
@@ -166,13 +170,14 @@ pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<Resto
     })
 }
 
-/// The album folder an archived `path` belongs to:
-/// `<album>/.gatefold-archive/<covers|case|lyrics>/<file>`.
-pub fn album_dir_of(path: &Path) -> Option<&Path> {
+/// The album folder an archived `path` belongs to: `<covers|case|lyrics>/<file>`
+/// in the album folder's archive (see [`crate::store`]).
+pub fn album_dir_of(path: &Path) -> Option<PathBuf> {
     let section = path.parent()?;
-    let archive = section.parent()?;
-    (archive.file_name()? == ARCHIVE_DIR && SECTIONS.contains(&section.file_name()?.to_str()?))
-        .then(|| archive.parent())?
+    if !SECTIONS.contains(&section.file_name()?.to_str()?) {
+        return None;
+    }
+    crate::store::folder_of(section.parent()?)
 }
 
 /// The file at `path` read as cover art to embed: a JPEG or PNG.
@@ -289,7 +294,7 @@ mod tests {
     #[test]
     fn a_cover_comes_back_and_the_current_one_is_skipped() {
         let dir = album("cover");
-        let covers = dir.join(ARCHIVE_DIR).join("covers");
+        let covers = crate::store::archive_of(&dir).join("covers");
         fs::create_dir_all(&covers).unwrap();
         fs::write(dir.join("cover.jpg"), b"\xff\xd8\xffnew").unwrap();
         fs::write(covers.join("cover-2026-01-02.png"), b"\x89PNGold").unwrap();

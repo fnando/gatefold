@@ -20,6 +20,8 @@ upgrade_cover = false               # replace covers smaller than that by larger
 retry_missed_after = "7d"               # don't look up a "not found" again within this
 artist_refresh_after = "30d"            # with --replace-artist-images: re-check an artist this often
 # state_dir = "~/.local/share/gatefold" # caches, backups and gatefold.db
+# store_dir = "~/.local/share/gatefold/store" # archive, keep/skip markers, image digests
+# path_map = { "/Volumes/Music" = "/mnt/music" } # local prefix = what the store files it under
 # user_agent = "my-library/1.0"         # default: gatefold/<version> (+repo)
 
 # gatefold run's jobs run in parallel, each on its own interval, and never

@@ -46,15 +46,15 @@ you already have.
   library. See [Optimizing images](#optimizing-images).
 - **Never overwrites** by default. With `--replace-lyrics` / `--replace-cover`, the
   corresponding embedded tag is overwritten: the previous cover is archived, dated, in the
-  album folder's hidden `.gatefold-archive/covers/` (the web UI restores from there), the
+  album folder's [archive](#where-gatefold-keeps-its-files) (`covers/`; the web UI restores from there), the
   previous lyrics under the state dir's `backup/`. Sidecars (`.lrc`, `cover.jpg`) are
   create-only without a replace flag, except a
-  `.lrc` with no timestamps, which is moved into the album folder's hidden
-  `.gatefold-archive/lyrics/`, dated, when lrclib has synced lyrics for the track.
+  `.lrc` with no timestamps, which is moved into the album folder's
+  archive (`lyrics/`), dated, when lrclib has synced lyrics for the track.
   Artist images are create-only too unless `--replace-artist-images` is set, which keeps the
-  previous files, dated, in the artist folder's hidden `.gatefold-archive/` before writing the
+  previous files, dated, in the artist folder's [archive](#where-gatefold-keeps-its-files) before writing the
   new ones.
-- **Keep your own images** with empty marker files: `.gatefold-keep` in an artist or album
+- **Keep your own images** with empty marker files: `.gatefold-keep` for an artist or album
   folder means its existing images are never replaced, even when replacing (missing ones are
   still written), and granular markers keep one kind each; `gatefold keep --file <image>` / `--dir <folder>`
   writes them for you. See [Keeping your own images](#keeping-your-own-images).
@@ -96,7 +96,6 @@ gatefold [--dir <DIR>] [OPTIONS]
 | --- | --- |
 | `--config <FILE>` | Config file (default `$XDG_CONFIG_HOME/gatefold/config.toml`); see [Config file](#config-file). (env: `GATEFOLD_CONFIG`) |
 | `--dir <DIR>` | Folder to scan recursively (default: the config's `library` folders, else the current directory). |
-| `--state-dir <DIR>` | Use a different directory for the cached lyrics (`lrc/`), images (`art/`), artist lookups (`artist/`), metadata (`metadata/`), and lyrics-tag backups (`backup/`). Defaults to `$XDG_DATA_HOME/gatefold`, or `~/.local/share/gatefold` when `$XDG_DATA_HOME` is unset. |
 | `--api-key <KEY>` | Secret `Lrclib-Api-Key` header (server-side model). Pair with `--app-id`. Prefer `--env-file` on shared hosts — a flag value shows up in `ps`. (env: `GATEFOLD_LRCLIB_API_KEY`) |
 | `--app-id <ID>` | `Lrclib-App-Id` header. Required alongside `--api-key` to unlock the higher rate-limit tier. (env: `GATEFOLD_LRCLIB_APP_ID`) |
 | `--env-file <FILE>` | Load `GATEFOLD_LRCLIB_API_KEY` / `GATEFOLD_LRCLIB_APP_ID` / `GATEFOLD_USER_AGENT` / `GATEFOLD_MUSICBRAINZ_URL` / `GATEFOLD_JELLYFIN_URL` / `GATEFOLD_JELLYFIN_API_KEY` from a `KEY=VALUE` env file instead of passing them as flags. Flags and real environment variables override the file; a read failure exits with an error. |
@@ -105,10 +104,10 @@ gatefold [--dir <DIR>] [OPTIONS]
 | `--delay-ms <MS>` | Delay between API requests in milliseconds (default `300`; docs recommend 200–500). |
 | `--dry-run` | Do everything a run would, but change no music file, folder or Jellyfin; report what would change ("would embed cover", "would replace folder.jpg"). Lookups and downloads are still cached. |
 | `--replace-lyrics` | Overwrite an existing embedded lyrics tag (backing up the previous value). |
-| `--replace-cover` | Overwrite an existing embedded cover and `cover.jpg` sidecar, e.g. to upgrade to Apple Music's larger artwork. The previous cover is archived, dated, in the album's `.gatefold-archive/covers/`, where the web UI restores it from. |
+| `--replace-cover` | Overwrite an existing embedded cover and `cover.jpg` sidecar, e.g. to upgrade to Apple Music's larger artwork. The previous cover is archived, dated, in the album's archive (`covers/`), where the web UI restores it from. |
 | `--cover-art-size <PX>` | Side of the cover art to fetch, in pixels (default `1500`): Apple Music's `<PX>x<PX>` rendition, capped at the original's size, and the Cover Art Archive thumbnail that fits it (250, 500 or 1200px; larger sizes get the 1200px one). Part of the cover cache key, so changing it fetches again. |
 | `--upgrade-cover` | Replace an embedded cover or `cover.jpg` smaller than `--cover-art-size` with a larger one, when one is available. Only ever goes up: a cover is never swapped for smaller or same-sized art (a 2500px cover stays at 2500), kept covers stay, and the previous cover is archived as with `--replace-cover`. |
-| `--replace-artist-images` | Overwrite an artist folder's `folder.jpg` / `backdrop.jpg` / motion backdrop / `logo.png` when the artist's image has changed; the previous files are kept, dated, in `.gatefold-archive/` (`primary/`, `backdrops/` and `logos/`). |
+| `--replace-artist-images` | Overwrite an artist folder's `folder.jpg` / `backdrop.jpg` / motion backdrop / `logo.png` when the artist's image has changed; the previous files are kept, dated, in the archive (`primary/`, `backdrops/` and `logos/`). |
 | `--artist-refresh-after <DURATION>` | With `--replace-artist-images`, don't re-check an artist's page if it was last checked within this long ago (`30d`, `12h`, `90m`, `45s`, `2w`). Missing images are still written. |
 | `--apple-url <URL>` | Use this Apple Music artist page (e.g. `https://music.apple.com/ca/artist/dead-fish/95758598`) for the one album artist under `--dir`, when `MusicBrainz` and Wikidata have no Apple Music link (or the wrong one). It's remembered in the state directory, so later runs keep using it, and this run replaces the artist's images as `--replace-artist-images` would. |
 | `--verify` | Validate each tag write with `ffprobe` on a temp copy before atomically swapping it in. |
@@ -141,7 +140,11 @@ Besides a run, gatefold has these commands:
 
 Everything a run needs can live in `~/.config/gatefold/config.toml` (or
 `$XDG_CONFIG_HOME/gatefold/config.toml`, `--config`, `GATEFOLD_CONFIG`), so nothing has to be
-passed as a flag. `gatefold config init` writes [the example](examples/config.toml):
+passed as a flag. Where gatefold keeps its own data is set only here, never by a flag, so every
+command agrees on it: `state_dir` (caches, backups and `gatefold.db`; default
+`$XDG_DATA_HOME/gatefold`, or `~/.local/share/gatefold`), and `store_dir` / `path_map` (see
+[Where gatefold keeps its files](#where-gatefold-keeps-its-files)). `gatefold config init`
+writes [the example](examples/config.toml):
 
 ```toml
 version = 1
@@ -258,7 +261,7 @@ doesn't, gets sidecars named in another case than their track: `01. song.lrc` ne
 `01. Song.flac`, or `Cover.JPG`. gatefold reads those as the track's (or folder's) sidecar,
 so it never writes a second one, but Jellyfin on Linux doesn't. `gatefold fix-case --dir
 ~/Music` renames them to what's expected; where two spellings sit side by side, it keeps the
-best (synced lyrics over plain) and moves the other into `.gatefold-archive/`. `--dry-run`
+best (synced lyrics over plain) and moves the other into the archive. `--dry-run`
 lists them. `gatefold run` finds them after every run, and the dashboard can fix them.
 
 ### Examples
@@ -301,17 +304,17 @@ For each discovered track:
 
 1. **Metadata** is read from the file (artist, title, album, duration, `MusicBrainz`
    release / release-group ids, and whether lyrics or cover art are already present) and
-   cached at `<state-dir>/metadata/<sha256(path)>.json` along with the file's mtime and size.
+   cached at `<state_dir>/metadata/<sha256(path)>.json` along with the file's mtime and size.
    Cached metadata is reused on later runs while the mtime and size still match; a file that
    was re-tagged or re-uploaded since is re-read, so changes it needs (e.g. a cover that is no
    longer embedded) are picked up. The snapshot is refreshed after gatefold's own writes.
 2. **Lyrics**: unless the track already has both a lyrics tag and an adjacent synced `.lrc`
    (one with at least one `[mm:ss]` timestamp), the
-   lyrics record is loaded from `<state-dir>/lrc/<sha256(path)>.json` if present, otherwise
+   lyrics record is loaded from `<state_dir>/lrc/<sha256(path)>.json` if present, otherwise
    fetched from `GET /api/get`. Only successful (`200`) responses are cached; `404` is not.
    When applying (not `--dry-run`), the plain lyrics are written to the lyrics tag (if the
    track has none) and the synced lyrics to `<track>.lrc` (if no sidecar exists, or it has
-   no timestamps: the old one is moved to `.gatefold-archive/lyrics/<track>-<YYYY-MM-DD>.lrc`
+   no timestamps: the old one is moved to the archive's `lyrics/<track>-<YYYY-MM-DD>.lrc`
    first).
 3. **Cover art**: when the file has a `MusicBrainz` release id, the album is first looked
    for on Apple Music through the public iTunes Lookup API (`itunes.apple.com/lookup`, no
@@ -321,7 +324,7 @@ For each discovered track:
    (`itunes.apple.com/search`) for the tagged album artist and title, in the tagged
    release country's storefront (else Apple's default, the US one), then in the album
    artist's country's storefront (from their `MusicBrainz` record, cached at
-   `<state-dir>/artist/<id>.mb.json` for the artist-images pass too) when the first has
+   `<state_dir>/artist/<id>.mb.json` for the artist-images pass too) when the first has
    nothing from the tagged year — a worldwide digital release by a Japanese band is sold
    in Japan, not the US — accepting an album with the same title and artist
    (ignoring case, accents and punctuation, and Apple's `- EP` / `- Single` suffix) and
@@ -335,10 +338,10 @@ For each discovered track:
    taken when neither lookup finds one that is. A match yields the artwork at `…/1500x1500bb.jpg`
    (capped at Apple's source size), which is the current digital edition's art. Otherwise
    the front cover comes from `coverartarchive.org/release/{id}/front`, falling back to
-   `release-group/{id}/front`. The image is cached at `<state-dir>/art/<sha256(release)>.*`
+   `release-group/{id}/front`. The image is cached at `<state_dir>/art/<sha256(release)>.*`
    — keyed by release, so it's downloaded **once per album** and reused for every track on
    it (a release with no art is remembered for the run and not re-requested); the Apple
-   match is cached at `<state-dir>/release/<id>.json`. When applying, the front cover is
+   match is cached at `<state_dir>/release/<id>.json`. When applying, the front cover is
    embedded (if the file has none) and written once per folder as `cover.jpg`. The album's
    [animated cover](#animated-covers), when it has one, is saved alongside as `cover.mp4`.
 
@@ -346,11 +349,11 @@ Then, once per distinct **album artist** seen during the scan (the `MusicBrainz`
 id in the tags; "Various Artists" is skipped):
 
 4. **Artist images**: the artist's URL relations are fetched from `MusicBrainz`
-   (`/ws/2/artist/{id}?inc=url-rels`, cached at `<state-dir>/artist/<id>.mb.json`) to find
+   (`/ws/2/artist/{id}?inc=url-rels`, cached at `<state_dir>/artist/<id>.mb.json`) to find
    its Apple Music and Spotify pages. When `MusicBrainz` has no Apple Music link, the
    artist's Wikidata item is asked for one (and for a Spotify id, if that's missing too):
    one query to the public SPARQL endpoint, by the Wikidata item `MusicBrainz` links to or
-   else by `MusicBrainz` artist id, cached at `<state-dir>/artist/<id>.wikidata.json`
+   else by `MusicBrainz` artist id, cached at `<state_dir>/artist/<id>.wikidata.json`
    whether or not it found anything. The Apple Music page is fetched first: it carries the
    artist's photo as a resizable asset, from which a square avatar of up to 1500px
    (`…/1500x1500bb.jpg`) is requested, and a 1920×1080 backdrop from the artwork Apple shows
@@ -366,7 +369,7 @@ id in the tags; "Various Artists" is skipped):
    folder, where it plays as the artist's background rather than being imported as a music
    video (`--skip-artist-videos` opts out). Some artists also have a **logo** (their
    wordmark on a transparent background), requested at its native size as a PNG. The
-   resolved URLs are cached at `<state-dir>/artist/<id>.json` and the bytes under `art/`,
+   resolved URLs are cached at `<state_dir>/artist/<id>.json` and the bytes under `art/`,
    keyed by URL. When applying, the files are written as `folder.jpg`, `backdrop.jpg` (and
    `backdrops/backdrop.mp4` and `logo.png`) into the **artist folder**: walking up from the track's folder, the
    nearest ancestor whose name matches the album artist (ignoring case and punctuation, so
@@ -391,7 +394,7 @@ Because lofty only rewrites metadata (never the audio), restoring a change needs
 previous value.
 
 A replaced cover goes where everything else gatefold sets aside goes: the album folder's
-hidden `.gatefold-archive/covers/`, dated (`cover-2026-12-07.jpg`; `-2`, `-3`, … for later
+archive (`covers/`), dated (`cover-2026-12-07.jpg`; `-2`, `-3`, … for later
 replaces the same day). The embedded cover and the `cover.jpg` next to it are usually the
 same image, so it's archived once: a file identical to one already archived is never written
 again. The web UI's album page lists the archive and restores from it: the file comes back as
@@ -402,7 +405,7 @@ way. `--upgrade-cover` archives like `--replace-cover` does.
 A replaced lyrics tag is snapshotted under the state directory instead:
 
 ```
-<state-dir>/backup/<sha256(path)>/<unix-seconds>/
+<state_dir>/backup/<sha256(path)>/<unix-seconds>/
     lyrics.txt            # previous unsynced lyrics
     meta.json             # original file path + which files were saved
 ```
@@ -410,7 +413,7 @@ A replaced lyrics tag is snapshotted under the state directory instead:
 Snapshots are only written when a tag is actually replaced with a *different* value, and
 they're versioned by timestamp, so repeated replace runs keep a history. A synced `.lrc`
 sidecar and a `folder.jpg` used as album cover are never touched (an unsynced `.lrc` is
-archived into `.gatefold-archive/lyrics/` and replaced, as above).
+archived into the archive (`lyrics/`) and replaced, as above).
 
 `--upgrade-cover` is the gentler version: it replaces only covers smaller than
 `--cover-art-size` (1500px by default), and only with larger art. Sizes are read from the
@@ -426,24 +429,26 @@ Apple Music had no match, get another chance. The first track of the album says 
 Artist images are the exception, since artists do refresh their photo to match a new album.
 With `--replace-artist-images`, each artist's page is re-resolved and, when the image URL
 differs from the one recorded at the last write, the existing files are moved aside before
-the new ones are written — into the artist folder's hidden `.gatefold-archive/`, dated:
+the new ones are written — into the artist folder's [archive](#where-gatefold-keeps-its-files), dated:
 
 ```
 <artist folder>/
-    folder.jpg                                              # current avatar
-    backdrop.jpg                                            # current backdrop
-    logo.png                                                # current logo (artists that have one)
-    backdrops/backdrop.mp4                                  # current motion backdrop (Jellyfin theme video)
-    .gatefold-archive/primary/folder-<YYYY-MM-DD>.jpg       # previous avatar(s)
-    .gatefold-archive/backdrops/backdrop-<YYYY-MM-DD>.jpg   # previous backdrop(s)
-    .gatefold-archive/backdrops/backdrop-<YYYY-MM-DD>.mp4   # previous motion backdrop(s)
-    .gatefold-archive/logos/logo-<YYYY-MM-DD>.png           # previous logo(s)
+    folder.jpg                                  # current avatar
+    backdrop.jpg                                # current backdrop
+    logo.png                                    # current logo (artists that have one)
+    backdrops/backdrop.mp4                      # current motion backdrop (Jellyfin theme video)
+
+<artist folder's archive>/
+    primary/folder-<YYYY-MM-DD>.jpg             # previous avatar(s)
+    backdrops/backdrop-<YYYY-MM-DD>.jpg         # previous backdrop(s)
+    backdrops/backdrop-<YYYY-MM-DD>.mp4         # previous motion backdrop(s)
+    logos/logo-<YYYY-MM-DD>.png                 # previous logo(s)
 ```
 
-Jellyfin ignores anything whose name starts with a dot (`**/.*` in its built-in ignore list),
-so archived files are never indexed, and old motion backdrops never play as theme videos.
+Archived files are never in the library Jellyfin indexes, so old motion backdrops never play
+as theme videos.
 Earlier versions archived into `primary/`, `backdrops/` and `logos/` directly in the artist
-folder; the artist pass moves those dated files into `.gatefold-archive/` (leaving the current
+folder; the artist pass moves those dated files into the archive (leaving the current
 `backdrops/backdrop.mp4` and any file of yours alone) and removes the old folders once empty.
 
 Every replace run fetches each artist's page to learn the current image URLs, and that's
@@ -454,8 +459,8 @@ library each time. Images an artist folder is missing are still written from the
 resolution, as on any run; the summary counts the skipped artists as `fresh`.
 
 A second replace run on the same day appends `-2`, `-3`, … rather than overwriting. Every
-artist file gatefold writes, current or archived, gets a `<file>.sha256` sidecar with its
-digest, so a replace run compares digests instead of rereading images and videos, and a
+artist file gatefold writes, current or archived, gets a `<file>.sha256` sidecar (in its folder's
+[store](#where-gatefold-keeps-its-files)) with its digest, so a replace run compares digests instead of rereading images and videos, and a
 replaced file whose contents are already in the archive (an artist switching back to an
 earlier photo) is dropped rather than archived twice. Unchanged images are left alone, so a
 replace run on an up-to-date library is a no-op apart from the page fetches.
@@ -490,7 +495,8 @@ again (`--retry-missed-after` limits how often).
 ### Keeping your own images
 
 For artists and albums whose art you picked yourself (a small artist with no photo on Apple
-Music, a better scan than the Cover Art Archive has), drop an empty marker file next to it.
+Music, a better scan than the Cover Art Archive has), keep them with an empty marker file
+(in the folder's [store](#where-gatefold-keeps-its-files)).
 gatefold then never replaces (or archives) those images, even with `--replace-artist-images`
 / `--replace-cover`. A kept image that's missing is still written, as on any run, so a marker
 only matters to replace runs. Lyrics are never affected.
@@ -514,7 +520,7 @@ one kind each:
 | --- | --- | --- |
 | `.gatefold-keep` | artist folder | `folder.jpg`, `backdrop.jpg`, `backdrops/backdrop.mp4`, `logo.png`, and the covers of every album below it |
 | `.gatefold-keep` | album folder | the album's cover (embedded in each track + `cover.jpg`) |
-| `.gatefold-primary-keep` | artist folder | `folder.jpg` (the image archived in `.gatefold-archive/primary/` on replace) |
+| `.gatefold-primary-keep` | artist folder | `folder.jpg` (the image archived in the archive's `primary/` on replace) |
 | `.gatefold-backdrop-keep` | artist folder | `backdrop.jpg` |
 | `.gatefold-video-keep` | artist folder | `backdrops/backdrop.mp4` |
 | `.gatefold-logo-keep` | artist folder | `logo.png` |
@@ -543,7 +549,7 @@ the lookups and the summary counts it as `kept`.
 Kept artist images are still checked on `--replace-artist-images` runs (unless
 `--artist-refresh-after` says the artist was checked recently). When Apple Music has a
 different image than the one you kept, gatefold leaves yours in place and saves Apple's,
-dated, in `.gatefold-archive/`. Only images that aren't archived yet are saved, so the archive
+dated, in the archive. Only images that aren't archived yet are saved, so the archive
 doesn't grow on every run. If you change your mind later,
 [`gatefold restore`](#restoring-an-archived-image) brings it in.
 
@@ -562,16 +568,17 @@ gatefold skip --dir "Music/Kemuri"   # every image in the folder
 `backdrops/backdrop.*` in an artist folder, `cover.*` and `cover.mp4` in an album folder. The album folders below
 an artist folder are left alone; pass them with their own `--dir`.
 
-It writes an empty `.gatefold-<sha256>-skip` marker next to each image, named after the
+It writes an empty `.gatefold-<sha256>-skip` marker for each image, in its folder's
+[store](#where-gatefold-keeps-its-files), named after the
 image's contents, and leaves the image where it is. On later runs:
 
 - An existing file with skipped contents counts as missing. The next run replaces it with a
   different image as soon as one is available, without `--replace-*` and even under a keep
-  marker. The old file is archived in its folder's `.gatefold-archive/`; a cover is
+  marker. The old file is archived in its folder's archive; a cover is
   swapped in each track as well as in `cover.jpg`.
 - A downloaded image with skipped contents is never written into that folder. Album covers
   count these as `rejected` in the summary. Artist images are saved, dated, in
-  `.gatefold-archive/` instead, unless they're there already, so
+  the archive instead, unless they're there already, so
   [`gatefold restore`](#restoring-an-archived-image) can bring them back.
 - When the cached cover is the skipped one, it's looked up again once per run, so a new Apple
   Music or Cover Art Archive image is picked up. Artist photos are re-checked on
@@ -580,6 +587,48 @@ image's contents, and leaves the image where it is. On later runs:
 You can skip `cover.jpg` / `cover.jpeg` / `cover.png`, the animated `cover.mp4`, and the artist files (`folder.jpg`,
 `backdrop.jpg`, `backdrops/backdrop.mp4`, `logo.png`). `gatefold skip --undo --file <image>`
 (or deleting the marker) takes it back.
+
+### Where gatefold keeps its files
+
+gatefold keeps the files it needs for each library folder outside the library, in a store
+under the state dir (`~/.local/share/gatefold/store`). Those files are the
+[archive](#archiving-an-image) of replaced covers, lyrics and artist images, the
+[keep](#keeping-your-own-images) and [skip](#skipping-an-image) markers, and the `.sha256`
+digests of the artist files it wrote. Each folder's files go under its absolute path, in an
+`@gatefold/` folder:
+
+```
+~/.local/share/gatefold/store/mnt/music/Kemuri/@gatefold/.gatefold-primary-keep
+~/.local/share/gatefold/store/mnt/music/Kemuri/@gatefold/folder.jpg.sha256
+~/.local/share/gatefold/store/mnt/music/Kemuri/@gatefold/archive/primary/folder-2026-01-31.jpg
+~/.local/share/gatefold/store/mnt/music/Kemuri/1997 - Little Playmate/@gatefold/archive/covers/cover-2026-12-07.jpg
+```
+
+The marker of a motion backdrop sits with the video's folder
+(`…/Kemuri/backdrops/@gatefold/`), as it would next to the video.
+
+`store_dir` in the config puts the store elsewhere.
+
+When the same library is mounted at different paths on different machines (`/mnt/music` on
+the server, `/Volumes/Music` on a Mac), map the local prefix to the one the store uses. Point
+`store_dir` at the server's store too, so both machines see the same keeps, skips and archive:
+
+```toml
+[general]
+store_dir = "/Volumes/gatefold/store"
+path_map = { "/Volumes/Music" = "/mnt/music" }
+```
+
+The longest matching prefix wins.
+
+Earlier versions kept these files in the library (the archive in each folder's hidden
+`.gatefold-archive/`, markers and digests next to the images), and gatefold no longer looks
+there. To move them into the store before the first run, use `bin/migrate-store` from a checkout (`--dry-run` first; it takes the same `--map`):
+
+```
+bin/migrate-store --dry-run --store ~/.local/share/gatefold/store \
+    --map /Volumes/Music=/mnt/music /Volumes/Music
+```
 
 ### Archiving an image
 
@@ -593,7 +642,7 @@ gatefold archive --file "Music/Kemuri/1997 - Little Playmate/cover.jpg"
 
 This takes `folder.jpg`, `backdrop.jpg`, `backdrops/backdrop.mp4` and `logo.png` in an artist
 folder, and `cover.*` and `cover.mp4` in an album folder. Each file is
-[skipped](#skipping-an-image), then moved, dated, into its folder's `.gatefold-archive/`, as a
+[skipped](#skipping-an-image), then moved, dated, into its folder's archive, as a
 replace run would. The next run writes a different image as soon as one is available, but
 never these contents again; an archived cover's tracks get the new one embedded then. To
 bring the file back, use [`gatefold restore`](#restoring-an-archived-image).
@@ -601,7 +650,7 @@ bring the file back, use [`gatefold restore`](#restoring-an-archived-image).
 ### Restoring an archived image
 
 To bring back a previous artist photo, backdrop, motion backdrop or logo, point
-`gatefold restore --dir` at the artist folder. It lists what's in its `.gatefold-archive/`
+`gatefold restore --dir` at the artist folder. It lists what's in its archive
 (newest first, marking versions you skipped) and asks which one to restore:
 
 ```
@@ -617,7 +666,7 @@ Archived artist files in Music/Kemuri:
 
 Restore which? [1-3, empty to cancel]: 2
 ✓ restored folder-2026-01-31.jpg as folder.jpg
-  folder.jpg skipped and archived as .gatefold-archive/primary/folder-2026-11-08.jpg
+  folder.jpg skipped and archived as ~/.local/share/gatefold/store/mnt/music/Kemuri/@gatefold/archive/primary/folder-2026-11-08.jpg
 ```
 
 Point it at an album folder for its covers (the ones a `--replace-cover` / `--upgrade-cover`
@@ -634,12 +683,12 @@ Archived album files in Music/Kemuri/1997 - Little Playmate:
 
 Restore which? [1-1, empty to cancel]: 1
 ✓ restored cover-2026-12-07.jpg as cover.jpg
-  cover.jpg skipped and archived as .gatefold-archive/covers/cover-2026-12-08.jpg
+  cover.jpg skipped and archived as ~/.local/share/gatefold/store/mnt/music/Kemuri/1997 - Little Playmate/@gatefold/archive/covers/cover-2026-12-08.jpg
   embedded in 12 track(s)
 ```
 
 Use `--file` with an archived file to restore it without the menu:
-`gatefold restore --file "Music/Kemuri/.gatefold-archive/primary/folder-2026-01-31.jpg"`.
+`gatefold restore --file ~/.local/share/gatefold/store/mnt/music/Kemuri/@gatefold/archive/primary/folder-2026-01-31.jpg`.
 
 The file being replaced is [skipped](#skipping-an-image) and then archived, so later runs don't
 write it back. If the restored image had been skipped, its marker is removed. A
@@ -683,7 +732,7 @@ gatefold optimize --dir Music             # do it
 ```
 
 It goes through artist files (`folder.jpg`, `backdrop.jpg`, `logo.png`) and their
-`.gatefold-archive/`, album covers (`cover.jpg`) and the front covers embedded in tracks; the
+archive, album covers (`cover.jpg`) and the front covers embedded in tracks; the
 same cover embedded in every track of an album is optimized once.
 
 Motion backdrops (`backdrops/backdrop.mp4` and the archived ones) still as Apple served them,
@@ -835,7 +884,7 @@ matched by their `MusicBrainz` id, else by folder name.
   every artist after its artist pass, unless given `--skip-jellyfin`.
 - **`pull`** copies the images only Jellyfin has (not its copies of the folders' own files)
   into the artist folders. Each is written when the folder has no file of its kind, and
-  archived, dated, in `.gatefold-archive/` otherwise, so [`restore`](#restoring-an-archived-image)
+  archived, dated, in the archive otherwise, so [`restore`](#restoring-an-archived-image)
   can bring it in. Existing files are never replaced, skip markers are honoured, images are
   optimized like any download, and a second pull adds nothing. JPEG and PNG only: WebP and
   AVIF stay in Jellyfin. Jellyfin itself isn't changed; run `push` next.
