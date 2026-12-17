@@ -8,7 +8,7 @@
 use crate::lossless::{self, Format};
 use crate::revision::{self, Revisions};
 use crate::state::CachedArt;
-use crate::writer;
+use crate::{paths, writer};
 use crate::{scanner, skip};
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -158,7 +158,7 @@ pub fn restore(dir: &Path, entry: &Entry, revisions: &Revisions) -> Result<Resto
     if target.exists() {
         bail!("{} is in the way", target.display());
     }
-    fs::rename(&entry.path, &target)
+    paths::move_file(&entry.path, &target)
         .with_context(|| format!("restoring {}", entry.path.display()))?;
     remove_digest(&entry.path);
     if !matches!(entry.kind, Kind::Lyrics(_)) {

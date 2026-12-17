@@ -119,6 +119,32 @@ pub fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
         .with_context(|| format!("moving {} to {}", work.display(), target.display()))
 }
 
+/// Move `from` to `to`, even across file systems (the store may live on another
+/// device than the library): a plain rename when possible, else a copy through
+/// a hidden `.<name>.part` next to `to`, renamed into place, then `from` removed.
+pub fn move_file(from: &Path, to: &Path) -> Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("moving {} to {}", from.display(), to.display()));
+        }
+    }
+    let name = to
+        .file_name()
+        .with_context(|| format!("{} has no file name", to.display()))?;
+    let work = to.with_file_name(format!(".{}.part", name.to_string_lossy()));
+    let copied = fs::copy(from, &work)
+        .and_then(|_| fs::File::open(&work)?.sync_all())
+        .and_then(|()| fs::rename(&work, to));
+    if let Err(err) = copied {
+        let _ = fs::remove_file(&work);
+        return Err(err).with_context(|| format!("copying {} to {}", from.display(), to.display()));
+    }
+    fs::remove_file(from).with_context(|| format!("removing {}", from.display()))
+}
+
 /// Clap value parser for a music path: [`resolve`]d, never refused (a path
 /// that isn't there is reported by the command that reads it).
 #[allow(clippy::unnecessary_wraps)]

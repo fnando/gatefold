@@ -1,3 +1,4 @@
+use crate::paths;
 use crate::state::digest_bytes;
 use anyhow::{Context, Result};
 use std::fs;
@@ -76,8 +77,7 @@ impl Revisions {
             .extension()
             .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
         let target = self.dated_target(archive_dir, &stem, &ext);
-        fs::rename(previous, &target)
-            .with_context(|| format!("moving {} to {}", previous.display(), target.display()))?;
+        paths::move_file(previous, &target)?;
         let _ = fs::remove_file(digest_path(previous));
         write_digest(&target, digest)?;
         Ok(Archived::Moved(target))
@@ -195,8 +195,7 @@ pub fn relocate(file: &Path, archive_dir: &Path) -> Result<()> {
         n += 1;
         target = archive_dir.join(format!("{stem}-{n}{ext}"));
     }
-    fs::rename(file, &target)
-        .with_context(|| format!("moving {} to {}", file.display(), target.display()))?;
+    paths::move_file(file, &target)?;
     let _ = fs::remove_file(digest_path(file));
     let _ = fs::remove_file(next_to(file));
     write_digest(&target, &digest)
@@ -204,8 +203,7 @@ pub fn relocate(file: &Path, archive_dir: &Path) -> Result<()> {
 
 /// Move `from` (whose SHA-256 is `digest`) to `to`, its digest sidecar with it.
 pub fn move_file(from: &Path, to: &Path, digest: &str) -> Result<()> {
-    fs::rename(from, to)
-        .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+    paths::move_file(from, to)?;
     let _ = fs::remove_file(digest_path(from));
     write_digest(to, digest)
 }
